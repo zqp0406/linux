@@ -1,68 +1,71 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Raspberry Pi CM0/CM4/CM5 DSI 屏 + 触摸 + RTC 集成设备树 Overlay
+ * =============================================================================
+ * Raspberry Pi CM0 DSI 屏 + 触摸(I2C1) + RTC(I2C0) 集成 Overlay
+ * =============================================================================
  *
- * 面板:     BOE EV043WVQ-N11 (4.3" 480x800 IPS, 驱动 IC ST7701S)
- * 触摸:     Goodix GT1158 (兼容 GT911 驱动, I2C 地址 0x14)
- * RTC:      Epson RX8130CE (I2C 地址 0x32)
- * 接口:     DSI1 视频 + I2C0 控制总线
+ * 硬件平台 : Raspberry Pi Compute Module Zero (CM0, BCM2837)
+ * 显示面板 : BOE EV043WVQ-N11 (4.3" 480x800 IPS, ST7701S)
+ * 触摸芯片 : Goodix GT1158  (I2C1 @ 0x14)
+ * RTC 芯片 : Epson RX8130CE (I2C0 @ 0x32)
  *
- * =====================================================================
+ * =============================================================================
  * 硬件接线表
- * =====================================================================
+ * =============================================================================
  *
- *  【屏幕 - DSI 接口】
- *   DSI1 CLKP/N     -> 屏幕 CLKP/N
- *   DSI1 D0P/N      -> 屏幕 D0P/N
- *   DSI1 D1P/N      -> 屏幕 D1P/N
+ *  【DSI 显示 (2-Lane)】
+ *    DSI1 CLKP/N   -> 屏 CLKP/N      (100Ω 差分, 对内等长 <0.15mm)
+ *    DSI1 D0P/N    -> 屏 D0P/N       (100Ω 差分)
+ *    DSI1 D1P/N    -> 屏 D1P/N       (100Ω 差分)
  *
- *  【屏幕 - 控制信号】
- *   GPIO16          -> 屏幕 RESET        (低有效, 20ms 断言 -> 150ms 释放)
- *   GPIO5           -> 屏幕升压使能       (高有效, 常开)
- *   GPIO13 (PWM1)   -> 屏幕背光 PWM      (50kHz, 占空比可调)
+ *  【显示控制】
+ *    GPIO16        -> 屏 RESET       (低有效, 断言20ms -> 释放150ms)
+ *    GPIO5         -> 屏升压使能      (高有效, 常开)
+ *    GPIO13/PWM1   -> 屏背光 PWM     (50kHz, 可调占空比)
  *
- *  【触摸 - I2C0 总线】
- *   GPIO44          -> 触摸 SDA          (i2c0 ALT1)
- *   GPIO45          -> 触摸 SCL          (i2c0 ALT1)
- *   GPIO6           -> 触摸 INT          (下降沿触发, 需要上拉)
- *   GPIO7           -> 触摸 RST          (低有效)
+ *  【触摸 (I2C1)】
+ *    GPIO2         -> 触摸 SDA1      (ALT0)
+ *    GPIO3         -> 触摸 SCL1      (ALT0)
+ *    GPIO6         -> 触摸 INT       (下降沿触发, 需外部上拉)
+ *    GPIO7         -> 触摸 RST       (低有效)
  *
- *  【RTC - I2C0 总线(与触摸共用)】
- *   GPIO44          -> RTC SDA           (并联)
- *   GPIO45          -> RTC SCL           (并联)
- *   GPIO26          -> RTC INT/IRQ       (下降沿触发, 需要上拉)
- *   GPIO18          -> RTC RST           (低有效, 由 gpio-hog 输出高电平释放)
- *   备用电池         -> RTC VBAT          (CR2032)
+ *  【RTC (I2C0)】
+ *    GPIO44        -> RTC SDA0       (ALT1)
+ *    GPIO45        -> RTC SCL0       (ALT1)
+ *    GPIO26        -> RTC INT        (下降沿触发)
+ *    GPIO18        -> RTC RST        (低有效, gpio-hog 输出高释放)
+ *    VBAT          -> CR2032 备用电池
  *
- * =====================================================================
+ * =============================================================================
  * I2C 总线拓扑
- * =====================================================================
+ * =============================================================================
  *
- *   树莓派 i2c0 (GPIO44/45, ALT1)
- *     |
- *     +-- 0x14 : Goodix GT1158 触摸控制器
- *     +-- 0x32 : Epson RX8130CE RTC
+ *   i2c1 (GPIO2/3, ALT0)          i2c0 (GPIO44/45, ALT1)
+ *     |                              |
+ *     +-- 0x14 Goodix GT1158         +-- 0x32 Epson RX8130CE
  *
- *   注意: i2c0mux 被禁用, i2c0 直接映射到 i2c0if 控制器
+ *   注意: i2c0mux 被禁用, i2c0if 直出
  *
- * =====================================================================
- * config.txt 需要的配套设置
- * =====================================================================
+ * =============================================================================
+ * config.txt 配套
+ * =============================================================================
  *
  *   [all]
- *   dtparam=audio=on
  *   dtoverlay=vc4-kms-v3d
+ *   dtparam=pwm=on
  *   dtoverlay=boe-43-st7701-dsi1
  *
- *   不要同时开:
- *     - dtparam=i2c_vc=on       (与 dtoverlay=i2c0,pins_44_45 冲突)
- *     - dtoverlay=i2c0,pins_44_45 (已合并到本 overlay)
- *     - dtparam=i2s=on          (会占用 GPIO18, 与 RTC RST 冲突)
- *     - dtparam=spi=on          (会占用 GPIO7/8/9/10/11, 与触摸 RST 潜在冲突)
+ *   禁用以下项以避免冲突:
+ *     dtparam=i2c_vc=on
+ *     dtoverlay=i2c0,pins_44_45
+ *     dtoverlay=i2c1,pins_44_45
+ *     dtoverlay=goodix,irq_pin=24,reset_pin=23
+ *     dtparam=i2s=on      (占用 GPIO18, 与 RTC RST 冲突)
+ *     dtparam=spi=on      (占用 GPIO7, 与触摸 RST 冲突)
  *
- * =====================================================================
- * 驱动侧关键参数 (panel-sitronix-st7701.c)
- * =====================================================================
+ * =============================================================================
+ * 驱动侧要求 (panel-sitronix-st7701.c)
+ * =============================================================================
  *
  *   mode_flags = VIDEO_HSE | VIDEO | LPM | CLOCK_NON_CONTINUOUS
  *   clock       = 36000 (60Hz) 或 41666 (70Hz)
@@ -71,6 +74,9 @@
  *   0x3A        = 0x70 (24bpp)
  *
  *   prepare_prev_first = true  (必须保留, 否则 -110 超时)
+ *
+ * 版本: v1.1  (2026-10-30, 触摸迁移至 i2c1, 补全 i2c1 引脚定义)
+ * =============================================================================
  */
 
 /dts-v1/;
@@ -79,10 +85,10 @@
 / {
 	compatible = "brcm,bcm2835";
 
-	/* ==================================================================
+	/* =========================================================================
 	 * fragment@0: 电源与背光
-	 *   - lcd_en: GPIO5 控制屏幕升压电路, 高有效, 常开
-	 *   - backlight: GPIO13 (PWM1) 调光, 50kHz, 7 级亮度
+	 *   lcd_en    - GPIO5 控制升压使能, 高有效, 常开
+	 *   backlight - GPIO13/PWM1 调光, 50kHz, 256 级
 	 * ==================================================================
 	 */
 	fragment@0 {
@@ -91,7 +97,7 @@
 			lcd_en: lcd-en-regulator {
 				compatible = "regulator-fixed";
 				regulator-name = "lcd_pwr_en";
-				gpio = <&gpio 5 0>;		/* GPIO5, active high */
+				gpio = <&gpio 5 0>;		/* GPIO5, ACTIVE_HIGH */
 				enable-active-high;
 				regulator-boot-on;
 				regulator-always-on;
@@ -99,7 +105,7 @@
 
 			backlight: backlight {
 				compatible = "pwm-backlight";
-				pwms = <&pwm 1 50000 0>;	/* PWM1, 50kHz */
+				pwms = <&pwm 1 50000 0>;	/* PWM1(GPIO13), 50kHz */
 				brightness-levels = <
 				0   1   2   3   4   5   6   7   8   9
 				10  11  12  13  14  15  16  17  18  19
@@ -134,10 +140,10 @@
 		};
 	};
 
-	/* ==================================================================
+	/* =========================================================================
 	 * fragment@1: 启用 PWM1 (GPIO13)
-	 * ==================================================================
-	 */
+	 *   引用官方 bcm2835-common.dtsi 预定义的 pwm1_gpio13 标签
+	 * ========================================================================= */
 	fragment@1 {
 		target = <&pwm>;
 		__overlay__ {
@@ -170,7 +176,7 @@
 			panel@0 {
 				compatible = "boe,ev043wvq-n11";
 				reg = <0>;
-				reset-gpios = <&gpio 16 1>;	/* GPIO16, active low */
+				reset-gpios = <&gpio 16 1>;		/* GPIO16, ACTIVE_LOW */
 				backlight = <&backlight>;
 				power-supply = <&lcd_en>;
 				status = "okay";
@@ -268,13 +274,13 @@
 			touch_pins: touch_pins {
 				brcm,pins = <6 7>;
 				brcm,function = <0 1>;	/* GPIO6 input, GPIO7 output */
-				brcm,pull = <2 0>;	/* GPIO6 pull-up, GPIO7 no pull */
+				brcm,pull = <2 0>;		/* GPIO6 pull-up, GPIO7 no pull */
 			};
 
 			rtc_rst_hog: rtc_rst_hog {
 				gpio-hog;
-				gpios = <18 0>;		/* GPIO18, active high */
-				output-high;		/* 启动时输出高电平, 释放 RTC 复位 */
+				gpios = <18 0>;			/* GPIO18, active high */
+				output-high;			/* 启动时输出高电平, 释放 RTC 复位 */
 				line-name = "rtc-reset";
 			};
 		};
@@ -283,10 +289,6 @@
 	/* ==================================================================
 	 * fragment@9: I2C0 总线上挂载的设备
 	 *
-	 *   Goodix GT1158 触摸 @ 0x14
-	 *     - 由复位时 INT 电平决定地址: INT 高 -> 0x14, INT 低 -> 0x5d
-	 *     - 本硬件配置为 0x14
-	 *
 	 *   Epson RX8130CE RTC @ 0x32
 	 *     - 使用 mainline rtc-ds1307 驱动 (支持 RX8130)
 	 *     - compatible 必须为 "epson,rx8130" (模块的 OF alias 只认此字符串)
@@ -294,6 +296,60 @@
 	 */
 	fragment@9 {
 		target = <&i2c0if>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* ---------- Epson RX8130CE RTC ---------- */
+			rtc: rx8130@32 {
+				compatible = "epson,rx8130";
+				reg = <0x32>;
+				interrupt-parent = <&gpio>;
+				interrupts = <26 2>;		/* GPIO26, falling edge */
+				/* 若不需要闹钟中断, 可删除 interrupt-parent
+				 * 和 interrupts 两行, 纯 I2C 轮询读时间
+				 */
+			};
+		};
+	};
+
+	/* =========================================================================
+	 * fragment@10: 启用 i2c1 控制器
+	 *   不依赖 config.txt 的 dtparam=i2c_arm=on, 显式启用
+	 * ========================================================================= */
+	fragment@10 {
+		target = <&i2c1>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c1_pins>;
+		};
+	};
+
+	/* =========================================================================
+	 * fragment@11: 显式定义 i2c1_pins 为 GPIO2/3 ALT0
+	 *   对应官方 i2c1-overlay.dts 的 fragment@1
+	 *   防止被其他 overlay (如 dtoverlay=i2c1,pins_44_45) 覆盖
+	 * ========================================================================= */
+	fragment@11 {
+		target = <&i2c1_pins>;
+		__overlay__ {
+			brcm,pins = <2 3>;
+			brcm,function = <4>;	/* ALT0 */
+		};
+	};
+
+	/* =========================================================================
+	 * fragment@12: i2c1 挂载 Goodix GT1158 触摸 (@ 0x14)
+	 *   地址由复位时 INT 电平决定: INT 高 -> 0x14, INT 低 -> 0x5D
+	 *   如 i2cdetect 在 0x14 找不到, 尝试改 reg = <0x5d>
+	 *
+	 *   Goodix GT1158 触摸 @ 0x14
+	 *     - 由复位时 INT 电平决定地址: INT 高 -> 0x14, INT 低 -> 0x5d
+	 *     - 本硬件配置为 0x14
+	 * ========================================================================= */
+	fragment@12 {
+		target = <&i2c1>;
 		__overlay__ {
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -314,17 +370,6 @@
 				 *   touchscreen-inverted-x;
 				 *   touchscreen-inverted-y;
 				 *   touchscreen-swapped-x-y;
-				 */
-			};
-
-			/* ---------- Epson RX8130CE RTC ---------- */
-			rtc: rx8130@32 {
-				compatible = "epson,rx8130";
-				reg = <0x32>;
-				interrupt-parent = <&gpio>;
-				interrupts = <26 2>;		/* GPIO26, falling edge */
-				/* 若不需要闹钟中断, 可删除 interrupt-parent
-				 * 和 interrupts 两行, 纯 I2C 轮询读时间
 				 */
 			};
 		};
