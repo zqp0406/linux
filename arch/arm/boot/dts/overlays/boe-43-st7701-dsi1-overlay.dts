@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Raspberry Pi CM0/CM4/CM5 DSI 屏 + 触摸 + RTC 集成设备树 Overlay
+ *
+ * 面板:     BOE EV043WVQ-N11 (4.3" 480x800 IPS, 驱动 IC ST7701S)
+ * 触摸:     Goodix GT1158 (兼容 GT911 驱动, I2C 地址 0x14)
+ * RTC:      Epson RX8130CE (I2C 地址 0x32)
+ * 接口:     DSI1 视频 + I2C0 控制总线
+ *
+ * =====================================================================
+ * 硬件接线表
+ * =====================================================================
+ *
+ *  【屏幕 - DSI 接口】
+ *   DSI1 CLKP/N     -> 屏幕 CLKP/N
+ *   DSI1 D0P/N      -> 屏幕 D0P/N
+ *   DSI1 D1P/N      -> 屏幕 D1P/N
+ *
+ *  【屏幕 - 控制信号】
+ *   GPIO16          -> 屏幕 RESET        (低有效, 20ms 断言 -> 150ms 释放)
+ *   GPIO5           -> 屏幕升压使能       (高有效, 常开)
+ *   GPIO13 (PWM1)   -> 屏幕背光 PWM      (50kHz, 占空比可调)
+ *
+ *  【触摸 - I2C0 总线】
+ *   GPIO44          -> 触摸 SDA          (i2c0 ALT1)
+ *   GPIO45          -> 触摸 SCL          (i2c0 ALT1)
+ *   GPIO6           -> 触摸 INT          (下降沿触发, 需要上拉)
+ *   GPIO7           -> 触摸 RST          (低有效)
+ *
+ *  【RTC - I2C0 总线(与触摸共用)】
+ *   GPIO44          -> RTC SDA           (并联)
+ *   GPIO45          -> RTC SCL           (并联)
+ *   GPIO26          -> RTC INT/IRQ       (下降沿触发, 需要上拉)
+ *   GPIO18          -> RTC RST           (低有效, 由 gpio-hog 输出高电平释放)
+ *   备用电池         -> RTC VBAT          (CR2032)
+ *
+ * =====================================================================
+ * I2C 总线拓扑
+ * =====================================================================
+ *
+ *   树莓派 i2c0 (GPIO44/45, ALT1)
+ *     |
+ *     +-- 0x14 : Goodix GT1158 触摸控制器
+ *     +-- 0x32 : Epson RX8130CE RTC
+ *
+ *   注意: i2c0mux 被禁用, i2c0 直接映射到 i2c0if 控制器
+ *
+ * =====================================================================
+ * config.txt 需要的配套设置
+ * =====================================================================
+ *
+ *   [all]
+ *   dtparam=audio=on
+ *   dtoverlay=vc4-kms-v3d
+ *   dtoverlay=boe-43-st7701-dsi1
+ *
+ *   不要同时开:
+ *     - dtparam=i2c_vc=on       (与 dtoverlay=i2c0,pins_44_45 冲突)
+ *     - dtoverlay=i2c0,pins_44_45 (已合并到本 overlay)
+ *     - dtparam=i2s=on          (会占用 GPIO18, 与 RTC RST 冲突)
+ *     - dtparam=spi=on          (会占用 GPIO7/8/9/10/11, 与触摸 RST 潜在冲突)
+ *
+ * =====================================================================
+ * 驱动侧关键参数 (panel-sitronix-st7701.c)
+ * =====================================================================
+ *
+ *   mode_flags = VIDEO_HSE | VIDEO | LPM | CLOCK_NON_CONTINUOUS
+ *   clock       = 36000 (60Hz) 或 41666 (70Hz)
+ *   lanes       = 2
+ *   format      = RGB888
+ *   0x3A        = 0x70 (24bpp)
+ *
+ *   prepare_prev_first = true  (必须保留, 否则 -110 超时)
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	/* ==================================================================
+	 * fragment@0: 电源与背光
+	 *   - lcd_en: GPIO5 控制屏幕升压电路, 高有效, 常开
+	 *   - backlight: GPIO13 (PWM1) 调光, 50kHz, 7 级亮度
+	 * ==================================================================
+	 */
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			lcd_en: lcd-en-regulator {
+				compatible = "regulator-fixed";
+				regulator-name = "lcd_pwr_en";
+				gpio = <&gpio 5 0>;		/* GPIO5, active high */
+				enable-active-high;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			backlight: backlight {
+				compatible = "pwm-backlight";
+				pwms = <&pwm 1 50000 0>;	/* PWM1, 50kHz */
+				brightness-levels = <
+				0   1   2   3   4   5   6   7   8   9
+				10  11  12  13  14  15  16  17  18  19
+				20  21  22  23  24  25  26  27  28  29
+				30  31  32  33  34  35  36  37  38  39
+				40  41  42  43  44  45  46  47  48  49
+				50  51  52  53  54  55  56  57  58  59
+				60  61  62  63  64  65  66  67  68  69
+				70  71  72  73  74  75  76  77  78  79
+				80  81  82  83  84  85  86  87  88  89
+				90  91  92  93  94  95  96  97  98  99
+				100 101 102 103 104 105 106 107 108 109
+				110 111 112 113 114 115 116 117 118 119
+				120 121 122 123 124 125 126 127 128 129
+				130 131 132 133 134 135 136 137 138 139
+				140 141 142 143 144 145 146 147 148 149
+				150 151 152 153 154 155 156 157 158 159
+				160 161 162 163 164 165 166 167 168 169
+				170 171 172 173 174 175 176 177 178 179
+				180 181 182 183 184 185 186 187 188 189
+				190 191 192 193 194 195 196 197 198 199
+				200 201 202 203 204 205 206 207 208 209
+				210 211 212 213 214 215 216 217 218 219
+				220 221 222 223 224 225 226 227 228 229
+				230 231 232 233 234 235 236 237 238 239
+				240 241 242 243 244 245 246 247 248 249
+				250 251 252 253 254 255>;
+				default-brightness-level = <127>;
+				power-supply = <&lcd_en>;
+				status = "okay";
+			};
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@1: 启用 PWM1 (GPIO13)
+	 * ==================================================================
+	 */
+	fragment@1 {
+		target = <&pwm>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&pwm1_gpio13>;
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@2: 挂载 DSI 面板到 dsi1
+	 *
+	 *   endpoint 现场创建, 不使用外部 label (基础 DT 中不存在 dsi1_out)
+	 *   data-lanes 属性 vc4 不解析, lane 数由驱动 dsi->lanes 决定
+	 * ==================================================================
+	 */
+	fragment@2 {
+		target = <&dsi1>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			port {
+				dsi1_out: endpoint {
+					remote-endpoint = <&panel_in>;
+				};
+			};
+
+			panel@0 {
+				compatible = "boe,ev043wvq-n11";
+				reg = <0>;
+				reset-gpios = <&gpio 16 1>;	/* GPIO16, active low */
+				backlight = <&backlight>;
+				power-supply = <&lcd_en>;
+				status = "okay";
+
+				port {
+					panel_in: endpoint {
+						remote-endpoint = <&dsi1_out>;
+					};
+				};
+			};
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@3: 启用 i2c0 控制器
+	 *   合并自官方 i2c0-overlay.dts
+	 * ==================================================================
+	 */
+	fragment@3 {
+		target = <&i2c0if>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c0_pins>;
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@4: 覆盖 i2c0_pins 为 GPIO44/45 (ALT1)
+	 *
+	 *   基础 DT 中 i2c0_pins 默认是 GPIO0/1, 这里改成 GPIO44/45
+	 *   ALT1 复用功能, 释放原本被 VideoCore HDMI DDC 占用的引脚
+	 * ==================================================================
+	 */
+	fragment@4 {
+		target = <&i2c0_pins>;
+		__overlay__ {
+			brcm,pins = <44 45>;
+			brcm,function = <5>;	/* ALT1 */
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@5: 禁用 i2c0mux
+	 *
+	 *   i2c0mux 会挡住 i2c0if 直接映射, 必须禁用
+	 * ==================================================================
+	 */
+	fragment@5 {
+		target = <&i2c0mux>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@6: 更新 i2c0 alias
+	 * ==================================================================
+	 */
+	fragment@6 {
+		target-path = "/aliases";
+		__overlay__ {
+			i2c0 = "/soc/i2c@7e205000";
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@7: 更新 i2c0 symbol (供其他 overlay 引用)
+	 * ==================================================================
+	 */
+	fragment@7 {
+		target-path = "/__symbols__";
+		__overlay__ {
+			i2c0 = "/soc/i2c@7e205000";
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@8: GPIO pinctrl 和 gpio-hog
+	 *
+	 *   touch_pins:
+	 *     GPIO6  - 触摸 INT 输入, 上拉
+	 *     GPIO7  - 触摸 RST 输出, 无上下拉
+	 *
+	 *   rtc_rst_hog:
+	 *     GPIO18 - RTC RST, 由 gpio-hog 在启动时输出高电平释放复位
+	 *     (mainline rtc-ds1307 驱动不处理 reset-gpios, 所以用 gpio-hog)
+	 *
+	 *   注: RTC INT (GPIO26) 不需要单独 pinctrl, 由 rtc 节点 interrupts 属性处理
+	 * ==================================================================
+	 */
+	fragment@8 {
+		target = <&gpio>;
+		__overlay__ {
+			touch_pins: touch_pins {
+				brcm,pins = <6 7>;
+				brcm,function = <0 1>;	/* GPIO6 input, GPIO7 output */
+				brcm,pull = <2 0>;	/* GPIO6 pull-up, GPIO7 no pull */
+			};
+
+			rtc_rst_hog: rtc_rst_hog {
+				gpio-hog;
+				gpios = <18 0>;		/* GPIO18, active high */
+				output-high;		/* 启动时输出高电平, 释放 RTC 复位 */
+				line-name = "rtc-reset";
+			};
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@9: I2C0 总线上挂载的设备
+	 *
+	 *   Goodix GT1158 触摸 @ 0x14
+	 *     - 由复位时 INT 电平决定地址: INT 高 -> 0x14, INT 低 -> 0x5d
+	 *     - 本硬件配置为 0x14
+	 *
+	 *   Epson RX8130CE RTC @ 0x32
+	 *     - 使用 mainline rtc-ds1307 驱动 (支持 RX8130)
+	 *     - compatible 必须为 "epson,rx8130" (模块的 OF alias 只认此字符串)
+	 * ==================================================================
+	 */
+	fragment@9 {
+		target = <&i2c0if>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* ---------- Goodix GT1158 触摸控制器 ---------- */
+			gt1x: goodix_ts@14 {
+				compatible = "goodix,gt911";
+				reg = <0x14>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&touch_pins>;
+				interrupt-parent = <&gpio>;
+				interrupts = <6 2>;		/* GPIO6, falling edge */
+				reset-gpios = <&gpio 7 0>;	/* GPIO7, active low */
+				irq-gpios = <&gpio 6 0>;	/* GPIO6, active low */
+				touchscreen-size-x = <480>;
+				touchscreen-size-y = <800>;
+				/* 若触摸方向与显示不一致, 可加入:
+				 *   touchscreen-inverted-x;
+				 *   touchscreen-inverted-y;
+				 *   touchscreen-swapped-x-y;
+				 */
+			};
+
+			/* ---------- Epson RX8130CE RTC ---------- */
+			rtc: rx8130@32 {
+				compatible = "epson,rx8130";
+				reg = <0x32>;
+				interrupt-parent = <&gpio>;
+				interrupts = <26 2>;		/* GPIO26, falling edge */
+				/* 若不需要闹钟中断, 可删除 interrupt-parent
+				 * 和 interrupts 两行, 纯 I2C 轮询读时间
+				 */
+			};
+		};
+	};
+};
