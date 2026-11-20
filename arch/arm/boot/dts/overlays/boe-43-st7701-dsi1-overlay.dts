@@ -21,7 +21,7 @@
  *  【显示控制】
  *    GPIO16        -> 屏 RESET       (低有效, 断言20ms -> 释放150ms)
  *    GPIO5         -> 屏升压使能      (高有效, 常开)
- *    GPIO13/PWM1   -> 屏背光 PWM     (50kHz, 可调占空比)
+ *    GPIO13/PWM1   -> 屏背光 PWM     (20kHz, 可调占空比)
  *
  *  【触摸 (I2C1)】
  *    GPIO2         -> 触摸 SDA1      (ALT0)
@@ -91,7 +91,7 @@
 	/* =========================================================================
 	 * fragment@0: 电源与背光
 	 *   lcd_en    - GPIO5 控制升压使能, 高有效, 常开
-	 *   backlight - GPIO13/PWM1 调光, 50kHz, 256 级
+	 *   backlight - GPIO13/PWM1 调光, 20kHz, 256 级
 	 * ==================================================================
 	 */
 	fragment@0 {
@@ -99,7 +99,7 @@
 		__overlay__ {
 			lcd_en: lcd-en-regulator {
 				compatible = "regulator-fixed";
-				regulator-name = "lcd_pwr_en";
+				regulator-name = "lcd_en";
 				gpio = <&gpio 5 GPIO_ACTIVE_HIGH>;
 				enable-active-high;
 				regulator-boot-on;
@@ -108,7 +108,7 @@
 
 			backlight: backlight {
 				compatible = "pwm-backlight";
-				pwms = <&pwm 1 50000 0>;	/* PWM1(GPIO13), 50kHz */
+				pwms = <&pwm 1 50000 0>;	/* PWM1(GPIO13), 50000ns=20kHz, 正常极性 */
 				brightness-levels = <
 				0   1   2   3   4   5   6   7   8   9
 				10  11  12  13  14  15  16  17  18  19
