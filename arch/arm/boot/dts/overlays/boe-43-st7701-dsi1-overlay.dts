@@ -6,7 +6,7 @@
  *
  * 硬件平台 : Raspberry Pi Compute Module Zero (CM0, BCM2837)
  * 显示面板 : BOE EV043WVQ-N11 (4.3" 480x800 IPS, ST7701S)
- * 触摸芯片 : Goodix GT1158  (I2C1 @ 0x14)
+ * 触摸芯片 : Goodix GT1158  (I2C1 @ 0x14, 复用 goodix,gt911 驱动)
  * RTC 芯片 : Epson RX8130CE (I2C0 @ 0x32)
  *
  * =============================================================================
@@ -27,13 +27,13 @@
  *    GPIO2         -> 触摸 SDA1      (ALT0)
  *    GPIO3         -> 触摸 SCL1      (ALT0)
  *    GPIO6         -> 触摸 INT       (下降沿触发, 需外部上拉)
- *    GPIO7         -> 触摸 RST       (低有效)
+ *    GPIO7         -> 触摸 RST       (芯片低有效; DT 用 GPIO_ACTIVE_HIGH, goodix 驱动约定)
  *
  *  【RTC (I2C0)】
  *    GPIO44        -> RTC SDA0       (ALT1)
  *    GPIO45        -> RTC SCL0       (ALT1)
  *    GPIO26        -> RTC INT        (下降沿触发)
- *    GPIO18        -> RTC RST        (低有效, gpio-hog 输出高释放)
+ *    GPIO18        -> RTC RST        (芯片低有效; gpio-hog 用 GPIO_ACTIVE_HIGH 输出高释放)
  *    VBAT          -> CR2032 备用电池
  *
  * =============================================================================
@@ -52,8 +52,8 @@
  *
  *   [all]
  *   dtoverlay=vc4-kms-v3d
- *   dtparam=pwm=on
  *   dtoverlay=boe-43-st7701-dsi1
+ *   (PWM1 由 fragment@1 直接启用, 无需 dtparam=pwm=on)
  *
  *   禁用以下项以避免冲突:
  *     dtparam=i2c_vc=on
@@ -64,7 +64,7 @@
  *     dtparam=spi=on      (占用 GPIO7, 与触摸 RST 冲突)
  *
  * =============================================================================
- * 驱动侧要求 (panel-sitronix-st7701.c)
+ * 驱动侧要求 (panel-boe-43-st7701.c)
  * =============================================================================
  *
  *   mode_flags = VIDEO_HSE | VIDEO | LPM | CLOCK_NON_CONTINUOUS
@@ -75,12 +75,15 @@
  *
  *   prepare_prev_first = true  (必须保留, 否则 -110 超时)
  *
- * 版本: v1.1  (2026-10-30, 触摸迁移至 i2c1, 补全 i2c1 引脚定义)
+ * 版本: v1.2  (2026-11-20, 注释按实际配置修正 + GPIO/IRQ/pinctrl 改用 dt-bindings 宏)
  * =============================================================================
  */
 
 /dts-v1/;
 /plugin/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/bcm2835.h>
 
 / {
 	compatible = "brcm,bcm2835";
@@ -97,7 +100,7 @@
 			lcd_en: lcd-en-regulator {
 				compatible = "regulator-fixed";
 				regulator-name = "lcd_pwr_en";
-				gpio = <&gpio 5 0>;		/* GPIO5, ACTIVE_HIGH */
+				gpio = <&gpio 5 GPIO_ACTIVE_HIGH>;
 				enable-active-high;
 				regulator-boot-on;
 				regulator-always-on;
@@ -176,7 +179,7 @@
 			panel@0 {
 				compatible = "boe,ev043wvq-n11";
 				reg = <0>;
-				reset-gpios = <&gpio 16 1>;		/* GPIO16, ACTIVE_LOW */
+				reset-gpios = <&gpio 16 GPIO_ACTIVE_LOW>;
 				backlight = <&backlight>;
 				power-supply = <&lcd_en>;
 				status = "okay";
@@ -215,7 +218,7 @@
 		target = <&i2c0_pins>;
 		__overlay__ {
 			brcm,pins = <44 45>;
-			brcm,function = <5>;	/* ALT1 */
+			brcm,function = <BCM2835_FSEL_ALT1>;
 		};
 	};
 
@@ -273,13 +276,13 @@
 		__overlay__ {
 			touch_pins: touch_pins {
 				brcm,pins = <6 7>;
-				brcm,function = <0 1>;	/* GPIO6 input, GPIO7 output */
-				brcm,pull = <2 0>;		/* GPIO6 pull-up, GPIO7 no pull */
+				brcm,function = <BCM2835_FSEL_GPIO_IN BCM2835_FSEL_GPIO_OUT>;	/* GPIO6 input, GPIO7 output */
+				brcm,pull = <BCM2835_PUD_UP BCM2835_PUD_OFF>;		/* GPIO6 pull-up, GPIO7 no pull */
 			};
 
 			rtc_rst_hog: rtc_rst_hog {
 				gpio-hog;
-				gpios = <18 0>;			/* GPIO18, active high */
+				gpios = <18 GPIO_ACTIVE_HIGH>;
 				output-high;			/* 启动时输出高电平, 释放 RTC 复位 */
 				line-name = "rtc-reset";
 			};
@@ -305,7 +308,7 @@
 				compatible = "epson,rx8130";
 				reg = <0x32>;
 				interrupt-parent = <&gpio>;
-				interrupts = <26 2>;		/* GPIO26, falling edge */
+				interrupts = <26 IRQ_TYPE_EDGE_FALLING>;		/* 下降沿 */
 				/* 若不需要闹钟中断, 可删除 interrupt-parent
 				 * 和 interrupts 两行, 纯 I2C 轮询读时间
 				 */
@@ -338,7 +341,7 @@
 		target = <&i2c1_pins>;
 		__overlay__ {
 			brcm,pins = <2 3>;
-			brcm,function = <4>;	/* ALT0 */
+			brcm,function = <BCM2835_FSEL_ALT0>;
 		};
 	};
 
@@ -357,16 +360,16 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			/* ---------- Goodix GT1158 触摸控制器 ---------- */
+			/* ---------- Goodix GT1158 触摸控制器 (复用 goodix,gt911 驱动) ---------- */
 			gt1x: goodix_ts@14 {
 				compatible = "goodix,gt911";
 				reg = <0x14>;
 				pinctrl-names = "default";
 				pinctrl-0 = <&touch_pins>;
 				interrupt-parent = <&gpio>;
-				interrupts = <6 2>;		/* GPIO6, falling edge */
-				reset-gpios = <&gpio 7 0>;	/* GPIO7, active low */
-				irq-gpios = <&gpio 6 0>;	/* GPIO6, active low */
+				interrupts = <6 IRQ_TYPE_EDGE_FALLING>;		/* 下降沿 */
+				reset-gpios = <&gpio 7 GPIO_ACTIVE_HIGH>;	/* goodix 驱动约定用高有效, 芯片复位实际低有效 */
+				irq-gpios = <&gpio 6 GPIO_ACTIVE_HIGH>;		/* goodix 驱动约定用高有效, 芯片中断实际低有效 */
 				touchscreen-size-x = <480>;
 				touchscreen-size-y = <800>;
 				/* 若触摸方向与显示不一致, 可加入:

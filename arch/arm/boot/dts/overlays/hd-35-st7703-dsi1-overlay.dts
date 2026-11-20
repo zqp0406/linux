@@ -46,8 +46,8 @@
  *
  *   [all]
  *   dtoverlay=vc4-kms-v3d
- *   dtparam=pwm=on
  *   dtoverlay=hd-35-st7703-dsi1
+ *   (PWM0 由 overlay fragment@2 直接启用, 无需 dtparam=pwm=on)
  *
  *   禁用以下项以避免冲突:
  *     dtparam=i2c_vc=on
@@ -60,14 +60,14 @@
  * =============================================================================
  *
  *   mode_flags = VIDEO_HSE | VIDEO | LPM | CLOCK_NON_CONTINUOUS
- *   clock       = 36000 (60Hz) 或 41666 (70Hz)
+ *   clock       = 22000 (59.33Hz)
  *   lanes       = 4
  *   format      = RGB888
- *   0x3A        = 0x70 (24bpp)
+ *   时序        = HSync20/HBP30/HFP30/VSync5/VBP13/VFP17
  *
  *   prepare_prev_first = true  (必须保留, 否则 -110 超时)
  *
- * 版本: v1.1  (2026-10-30, 触摸 i2c0, 补全 i2c0 引脚定义)
+ * 版本: v1.2  (2026-11-20, 补全结尾 }; , 修正驱动侧时序说明)
  * =============================================================================
  */
 
@@ -340,4 +340,5 @@
 		};
 	};
 };
+
 

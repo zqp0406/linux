@@ -971,6 +971,16 @@ config DRM_PANEL_BOE_43_ST7701
 	  Say Y here if you want to enable support for the Boe 43 ST7701
 	  controller for 480X800 LCD panels with MIPI system interfaces.
 
+config DRM_PANEL_HD_35_ST7703
+	tristate "HuaDi HD35074C30-H ST7703 based MIPI DSI panels"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the HuaDi
+	  HD35074C30-H 3.5" 640X480 LCD panel (ST7703 controller)
+	  with a 4-lane MIPI DSI interface.
+
 config DRM_PANEL_SITRONIX_ST7701
 	tristate "Sitronix ST7701 panel driver"
 	depends on OF
