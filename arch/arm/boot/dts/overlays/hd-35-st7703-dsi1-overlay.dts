@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * =============================================================================
+ * Raspberry Pi CM0 DSI 屏 + 触摸(I2C0) 集成 Overlay
+ * =============================================================================
+ *
+ * 硬件平台 : Raspberry Pi Compute Module Zero (CM0, BCM2837)
+ * 显示面板 : HD35074C30-H (3.5" 640x480 TFT, ST7703)
+ * 触摸芯片 : Goodix GT911  (I2C0 @ 0x14)
+ *
+ * =============================================================================
+ * 硬件接线表
+ * =============================================================================
+ *
+ *  【DSI 显示 (4-Lane)】
+ *    DSI1 CLKP/N   -> 屏 CLKP/N      (100Ω 差分, 对内等长 <0.15mm)
+ *    DSI1 D0P/N    -> 屏 D0P/N       (100Ω 差分)
+ *    DSI1 D1P/N    -> 屏 D1P/N       (100Ω 差分)
+ *    DSI1 D2P/N    -> 屏 D2P/N       (100Ω 差分)
+ *    DSI1 D3P/N    -> 屏 D3P/N       (100Ω 差分)
+ *
+ *  【显示控制】
+ *    GPIO23        -> 屏 TE          (高有效, 帧同步)
+ *    GPIO22        -> 屏 RESET       (低有效, 断言20ms -> 释放150ms)
+ *    GPIO12/PWM0   -> 屏背光 PWM     (50kHz, 可调占空比)
+ *
+ *  【触摸 (I2C0)】
+ *    GPIO44        -> 触摸 SDA0      (ALT1)
+ *    GPIO45        -> 触摸 SCL0      (ALT1)
+ *    GPIO20        -> 触摸 INT       (下降沿触发, 需外部上拉)
+ *    GPIO26        -> 触摸 RST       (低有效)
+ *
+ * =============================================================================
+ * I2C 总线拓扑
+ * =============================================================================
+ *
+ *   i2c0 (GPIO44/45, ALT1)
+ *     |
+ *     +-- 0x14 Goodix GT911
+ *
+ *   注意: i2c0mux 被禁用, i2c0if 直出
+ *
+ * =============================================================================
+ * config.txt 配套
+ * =============================================================================
+ *
+ *   [all]
+ *   dtoverlay=vc4-kms-v3d
+ *   dtparam=pwm=on
+ *   dtoverlay=hd-35-st7703-dsi1
+ *
+ *   禁用以下项以避免冲突:
+ *     dtparam=i2c_vc=on
+ *     dtoverlay=i2c0,pins_44_45
+ *     dtoverlay=i2c1,pins_44_45
+ *     dtoverlay=goodix,irq_pin=20,reset_pin=26
+ *
+ * =============================================================================
+ * 驱动侧要求 (panel-hd-35-st7703.c)
+ * =============================================================================
+ *
+ *   mode_flags = VIDEO_HSE | VIDEO | LPM | CLOCK_NON_CONTINUOUS
+ *   clock       = 36000 (60Hz) 或 41666 (70Hz)
+ *   lanes       = 4
+ *   format      = RGB888
+ *   0x3A        = 0x70 (24bpp)
+ *
+ *   prepare_prev_first = true  (必须保留, 否则 -110 超时)
+ *
+ * 版本: v1.1  (2026-10-30, 触摸 i2c0, 补全 i2c0 引脚定义)
+ * =============================================================================
+ */
+
+/dts-v1/;
+/plugin/;
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	/* =========================================================================
+	 * fragment@0: 背光
+	 *   backlight - GPIO12/PWM0 调光, 20kHz, 256 级
+	 * ==================================================================
+	 */
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			lcd_en: lcd-en-regulator {
+				compatible = "regulator-fixed";
+				regulator-name = "lcd_en";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+				/* 无 gpio：背光电源常开，仅由 PWM0 调光 */
+			};
+
+			backlight: backlight {
+				compatible = "pwm-backlight";
+				pwms = <&pwm 0 50000 0>;	/* PWM0(GPIO12), 20kHz */
+				brightness-levels = <
+				0   1   2   3   4   5   6   7   8   9
+				10  11  12  13  14  15  16  17  18  19
+				20  21  22  23  24  25  26  27  28  29
+				30  31  32  33  34  35  36  37  38  39
+				40  41  42  43  44  45  46  47  48  49
+				50  51  52  53  54  55  56  57  58  59
+				60  61  62  63  64  65  66  67  68  69
+				70  71  72  73  74  75  76  77  78  79
+				80  81  82  83  84  85  86  87  88  89
+				90  91  92  93  94  95  96  97  98  99
+				100 101 102 103 104 105 106 107 108 109
+				110 111 112 113 114 115 116 117 118 119
+				120 121 122 123 124 125 126 127 128 129
+				130 131 132 133 134 135 136 137 138 139
+				140 141 142 143 144 145 146 147 148 149
+				150 151 152 153 154 155 156 157 158 159
+				160 161 162 163 164 165 166 167 168 169
+				170 171 172 173 174 175 176 177 178 179
+				180 181 182 183 184 185 186 187 188 189
+				190 191 192 193 194 195 196 197 198 199
+				200 201 202 203 204 205 206 207 208 209
+				210 211 212 213 214 215 216 217 218 219
+				220 221 222 223 224 225 226 227 228 229
+				230 231 232 233 234 235 236 237 238 239
+				240 241 242 243 244 245 246 247 248 249
+				250 251 252 253 254 255>;
+				default-brightness-level = <127>;
+				power-supply = <&lcd_en>;
+				status = "okay";
+			};
+		};
+	};
+
+	/* =========================================================================
+	 * fragment@1: GPIO pinctrl
+	 *
+	 *   pwm0_pins_12      : GPIO12 ALT0, PWM0
+	 *   i2c0_pins_44_45   : GPIO44/45 ALT1, I2C0
+	 *   touch_pins        : GPIO20 INT 输入, GPIO26 RST 输出
+	 *   panel_te_pins     : GPIO23 TE 输入
+	 *
+	 *   触摸 INT 需要外部上拉，所以 GPIO20 内部不拉。
+	 * ========================================================================= */
+	fragment@1 {
+		target = <&gpio>;
+		__overlay__ {
+
+			pwm0_pins_12: pwm0_pins_12 {
+				brcm,pins = <12>;
+				brcm,function = <4>;	/* ALT0 */
+			};
+
+			i2c0_pins_44_45: i2c0_pins_44_45 {
+				brcm,pins = <44 45>;
+				brcm,function = <5>;	/* ALT1 */
+				brcm,pull = <0 0>;		/* 外部上拉 */
+			};
+
+			panel_te_pins: panel_te_pins {
+				brcm,pins = <23>;
+				brcm,function = <0>;	/* 输入 */
+				brcm,pull = <0>;		/* 无上下拉 */
+			};
+		};
+	};
+
+	/* =========================================================================
+	 * fragment@2: 启用 PWM0 (GPIO12)
+	 * ========================================================================= */
+	fragment@2 {
+		target = <&pwm>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&pwm0_pins_12>;
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@3: 挂载 DSI 面板到 dsi1
+	 *
+	 *   endpoint 现场创建, 不使用外部 label (基础 DT 中不存在 dsi1_out)
+	 *   data-lanes 属性 vc4 不解析, lane 数由驱动 dsi->lanes 决定
+	 * ==================================================================
+	 */
+	fragment@3 {
+		target = <&dsi1>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			port {
+				dsi1_out: endpoint {
+					remote-endpoint = <&panel_in>;
+				};
+			};
+
+			panel@0 {
+				compatible = "hd,hd35074c30-h";
+				reg = <0>;
+				reset-gpios = <&gpio 22 GPIO_ACTIVE_LOW>;
+				backlight = <&backlight>;
+				power-supply = <&lcd_en>;
+				status = "okay";
+
+				/* mainline ST7703 不使用 TE；若自定义驱动需要，取消注释：
+				 * te-gpios = <&gpio 23 0>;	// GPIO23, ACTIVE_HIGH
+				 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&panel_te_pins>;
+
+				port {
+					panel_in: endpoint {
+						remote-endpoint = <&dsi1_out>;
+					};
+				};
+			};
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@4: 启用 i2c0 控制器
+	 *   合并自官方 i2c0-overlay.dts
+	 * ==================================================================
+	 */
+	fragment@4 {
+		target = <&i2c0if>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c0_pins>;
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@5: 覆盖 i2c0_pins 为 GPIO44/45 (ALT1)
+	 *
+	 *   基础 DT 中 i2c0_pins 默认是 GPIO0/1, 这里改成 GPIO44/45
+	 *   ALT1 复用功能, 释放原本被 VideoCore HDMI DDC 占用的引脚
+	 * ==================================================================
+	 */
+	fragment@5 {
+		target = <&i2c0_pins>;
+		__overlay__ {
+			brcm,pins = <44 45>;
+			brcm,function = <5>;	/* ALT1 */
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@6: 禁用 i2c0mux
+	 *
+	 *   i2c0mux 会挡住 i2c0if 直接映射, 必须禁用
+	 * ==================================================================
+	 */
+	fragment@6 {
+		target = <&i2c0mux>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@7: 更新 i2c0 alias
+	 * ==================================================================
+	 */
+	fragment@7 {
+		target-path = "/aliases";
+		__overlay__ {
+			i2c0 = "/soc/i2c@7e205000";
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@8: 更新 i2c0 symbol (供其他 overlay 引用)
+	 * ==================================================================
+	 */
+	fragment@8 {
+		target-path = "/__symbols__";
+		__overlay__ {
+			i2c0 = "/soc/i2c@7e205000";
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@9: GPIO pinctrl 和 gpio-hog
+	 *
+	 *   touch_pins:
+	 *     GPIO20  - 触摸 INT 输入, 上拉
+	 *     GPIO26  - 触摸 RST 输出, 无上下拉
+	 * ==================================================================
+	 */
+	fragment@9 {
+		target = <&gpio>;
+		__overlay__ {
+			touch_pins: touch_pins {
+				brcm,pins = <20 26>;
+				brcm,function = <0 1>;	/* GPIO20 input, GPIO26 output */
+				brcm,pull = <2 0>;		/* GPIO20 pull-up, GPIO26 no pull */
+			};
+		};
+	};
+
+	/* ==================================================================
+	 * fragment@10: i2c0 挂载 Goodix GT911 触摸 (@ 0x14)
+	 *   地址由复位时 INT 电平决定: INT 高 -> 0x14, INT 低 -> 0x5D
+	 *   如 i2cdetect 在 0x14 找不到, 尝试改 reg = <0x5d>
+	 *
+	 *   Goodix GT911 触摸 @ 0x14
+	 *     - 由复位时 INT 电平决定地址: INT 高 -> 0x14, INT 低 -> 0x5d
+	 *     - 本硬件配置为 0x14
+	 * ==================================================================
+	 */
+	fragment@10 {
+		target = <&i2c0if>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* ---------- Goodix GT911 触摸控制器 ---------- */
+			gt1x: goodix_ts@14 {
+				compatible = "goodix,gt911";
+				reg = <0x14>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&touch_pins>;
+				interrupt-parent = <&gpio>;
+				interrupts = <20 2>;		/* GPIO20, falling edge */
+				reset-gpios = <&gpio 26 GPIO_ACTIVE_LOW>;
+				irq-gpios = <&gpio 20 GPIO_ACTIVE_HIGH>;
+				touchscreen-size-x = <640>;
+				touchscreen-size-y = <480>;
+				/* 若触摸方向与显示不一致, 可加入:
+				 *   touchscreen-inverted-x;
+				 *   touchscreen-inverted-y;
+				 *   touchscreen-swapped-x-y;
+				 */
+			};
+		};
+	};
+};
+
