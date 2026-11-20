@@ -309,6 +309,9 @@
 				/* 若不需要闹钟中断, 可删除 interrupt-parent
 				 * 和 interrupts 两行, 纯 I2C 轮询读时间
 				 */
+				
+				/* 关键：显式声明电池不可充电（CR2032），驱动会据此启用 INIEN */
+    			aux-voltage-chargeable = <0>;
 			};
 		};
 	};
