@@ -14,6 +14,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+#include <linux/debugfs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -22,6 +23,10 @@
 
 #define DRV_NAME "panel-hd-35-st7703"
 #define DRV_VERSION "1.0"
+
+/* DCS "test pattern" commands used by the debugfs diagnostic */
+#define ST7703_CMD_ALL_PIXEL_OFF 0x22
+#define ST7703_CMD_ALL_PIXEL_ON  0x23
 
 /*
  * Power-on timing parameters.
@@ -56,6 +61,7 @@ struct rpi_dsi_display {
 	const struct rpi_dsi_display_desc *desc;
 	struct gpio_desc *reset;
 	enum drm_panel_orientation orientation;
+	struct dentry *debugfs;
 };
 
 static inline struct rpi_dsi_display *to_rpi_dsi_display(struct drm_panel *panel)
@@ -71,10 +77,9 @@ static inline struct rpi_dsi_display *to_rpi_dsi_display(struct drm_panel *panel
  * Notes:
  *   - 0x11/0x29 are not included here; they are sent by the panel
  *     framework in prepare/enable callbacks.
- *   - 0xC1 (SETPOWER) is intentionally omitted, exactly as in the
- *     vendor file (its line is commented out there). The panel runs
- *     from its OTP power defaults. Alternative values for tuning are
- *     listed below.
+ *   - 0xC1 (SETPOWER) is sent explicitly (the vendor file only has it
+ *     in a comment); it configures the VGH/VGL gate voltages that the
+ *     gate driver needs to turn pixels on.
  *   - 0xBA sets MIPI lane count: 0x33 = 4-lane (VC=0, Lane_Number=3).
  *   - 0xB4=0x82 sets column inversion (vendor note: fixes gray-level
  *     horizontal stripes).
@@ -129,13 +134,20 @@ static int hd35074c30h_init_sequence(struct mipi_dsi_device *dsi)
 				      0x00, 0x12, 0x70, 0x00);
 
 	/*
-	 * SETPOWER (0xC1) is omitted on purpose — the vendor file has it
-	 * commented out. If gamma/VGH/VGL needs tuning, try one of:
-	 *   mipi_dsi_dcs_write_seq_multi(&ctx, 0xC1, 0x53, 0xC0, 0x32, 0x32,
-	 *       0x77, 0xE1, 0xDD, 0xDD, 0x77, 0x77, 0x33, 0x33);
-	 *   mipi_dsi_dcs_write_seq_multi(&ctx, 0xC1, 0x25, 0xC0, 0x32, 0x32,
-	 *       0x77, 0xE4, 0xFF, 0xFF, 0xCC, 0xCC, 0x77, 0x77);
+	 * SETPOWER (0xC1) — VGH/VGL gate-boost voltages (VBTHS/VBTLS)
+	 * and boost charge-pump divider ratios.
+	 *
+	 * The vendor file has this line commented out, but the value in
+	 * the comment is byte-for-byte identical to the mainline rg353v2
+	 * panel (also 640x480 4-lane, with an otherwise near-identical
+	 * init sequence). Without VGH the gate driver cannot turn any TFT
+	 * on, so the panel shows a pure black frame even though the
+	 * backlight is lit — exactly the symptom we hit. Send it explicitly
+	 * instead of relying on OTP power defaults.
 	 */
+	mipi_dsi_dcs_write_seq_multi(&ctx, 0xC1, 0x53, 0xC0, 0x32, 0x32,
+				      0x77, 0xE1, 0xDD, 0xDD, 0x77, 0x77, 0x33,
+				      0x33);
 
 	/* SETECO */
 	mipi_dsi_dcs_write_seq_multi(&ctx, 0xC6, 0x82, 0x00, 0xBF, 0xFF, 0x00,
@@ -228,23 +240,24 @@ static const struct rpi_dsi_display_desc hd35074c30h_desc = {
 	.lanes = 4,
 
 	/*
-	 * mode_flags - same combination verified on vc4 + ST7701S (this
-	 * platform); ST7703 has identical MIPI behaviour. Do not change
-	 * without reason.
+	 * mode_flags - follow the mainline ST7703 driver
+	 * (panel-sitronix-st7703.c), which uses burst video mode for every
+	 * ST7703 panel. Unlike ST7701S (VIDEO_HSE), ST7703 needs burst
+	 * mode + no EOT packet to actually accept the video stream.
 	 *
-	 *   MIPI_DSI_MODE_VIDEO_HSE
-	 *       Send sync events in HS mode. Required on vc4.
 	 *   MIPI_DSI_MODE_VIDEO
 	 *       Video mode (not command mode).
+	 *   MIPI_DSI_MODE_VIDEO_BURST
+	 *       Burst video mode (ST7703 reference init uses this).
+	 *   MIPI_DSI_MODE_NO_EOT_PACKET
+	 *       Disable end-of-transmission packet.
 	 *   MIPI_DSI_MODE_LPM
 	 *       Allow commands to be sent in low-power mode.
-	 *   MIPI_DSI_CLOCK_NON_CONTINUOUS
-	 *       Stop DSI clock when idle.
 	 */
-	.flags = MIPI_DSI_MODE_VIDEO_HSE |
-		 MIPI_DSI_MODE_VIDEO |
-		 MIPI_DSI_MODE_LPM |
-		 MIPI_DSI_CLOCK_NON_CONTINUOUS,
+	.flags = MIPI_DSI_MODE_VIDEO |
+		 MIPI_DSI_MODE_VIDEO_BURST |
+		 MIPI_DSI_MODE_NO_EOT_PACKET |
+		 MIPI_DSI_MODE_LPM,
 	.format = MIPI_DSI_FMT_RGB888,
 	.init_sequence = hd35074c30h_init_sequence,
 	.pwr_timing = &hd35074c30h_pwr_timing,
@@ -404,6 +417,50 @@ static const struct drm_panel_funcs rpi_dsi_display_funcs = {
 };
 
 /* ==================================================================
+ * debugfs diagnostics
+ * ==================================================================
+ */
+
+/*
+ * Force the controller to drive every pixel on (0x23) or off (0x22).
+ * This bypasses the incoming video stream, so it is the fastest way to
+ * tell a "panel/gate-driver problem" (stays black) from a "video
+ * stream/timing problem" (turns white).
+ *
+ *   echo 1 > /sys/kernel/debug/panel-hd-35-st7703/allpixelson
+ *   echo 0 > /sys/kernel/debug/panel-hd-35-st7703/allpixelson
+ */
+static int rpi_dsi_display_allpixelson_set(void *data, u64 val)
+{
+	struct rpi_dsi_display *rpi_dsi_display = data;
+	struct mipi_dsi_multi_context ctx = { .dsi = rpi_dsi_display->dsi };
+
+	if (val)
+		mipi_dsi_generic_write_seq_multi(&ctx, ST7703_CMD_ALL_PIXEL_ON);
+	else
+		mipi_dsi_generic_write_seq_multi(&ctx, ST7703_CMD_ALL_PIXEL_OFF);
+
+	return ctx.accum_err;
+}
+
+DEFINE_SIMPLE_ATTRIBUTE(rpi_dsi_display_allpixelson_fops, NULL,
+			rpi_dsi_display_allpixelson_set, "%llu\n");
+
+static void rpi_dsi_display_debugfs_init(struct rpi_dsi_display *ctx)
+{
+	ctx->debugfs = debugfs_create_dir(DRV_NAME, NULL);
+
+	debugfs_create_file("allpixelson", 0600, ctx->debugfs, ctx,
+			    &rpi_dsi_display_allpixelson_fops);
+}
+
+static void rpi_dsi_display_debugfs_remove(struct rpi_dsi_display *ctx)
+{
+	debugfs_remove_recursive(ctx->debugfs);
+	ctx->debugfs = NULL;
+}
+
+/* ==================================================================
  * DCS backlight fallback (used when DT has no backlight node)
  * ==================================================================
  */
@@ -542,6 +599,9 @@ static int rpi_dsi_display_probe(struct mipi_dsi_device *dsi)
 	}
 
 	dev_info(dev, "probe successful\n");
+
+	rpi_dsi_display_debugfs_init(rpi_dsi_display);
+
 	return 0;
 }
 
@@ -552,6 +612,7 @@ static void rpi_dsi_display_remove(struct mipi_dsi_device *dsi)
 	dev_info(&dsi->dev, "removing driver\n");
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&rpi_dsi_display->panel);
+	rpi_dsi_display_debugfs_remove(rpi_dsi_display);
 }
 
 /* ==================================================================

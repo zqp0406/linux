@@ -59,7 +59,7 @@
  * 驱动侧要求 (panel-hd-35-st7703.c)
  * =============================================================================
  *
- *   mode_flags = VIDEO_HSE | VIDEO | LPM | CLOCK_NON_CONTINUOUS
+ *   mode_flags = VIDEO | VIDEO_BURST | NO_EOT_PACKET | LPM
  *   clock       = 22000 (59.33Hz)
  *   lanes       = 4
  *   format      = RGB888
