@@ -171,7 +171,7 @@ static int hd35074c30h_init_sequence(struct mipi_dsi_device *dsi)
 	/* SETGIP2 (backward GIP timing) */
 	mipi_dsi_dcs_write_seq_multi(&ctx, 0xEA,
 				      0x00, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x00,
-				      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				      0x00, 0x00, 0x00, 0x00, 0x00,
 				      0x88, 0xF8, 0x18, 0xF8, 0x83, 0x31, 0x17,
 				      0x75, 0x58, 0x88, 0x88, 0x88, 0xF8, 0x08,
 				      0xF8, 0x82, 0x20, 0x06, 0x64, 0x48, 0x88,
@@ -267,12 +267,12 @@ static int rpi_dsi_display_prepare(struct drm_panel *panel)
 	dev_info(panel->dev, "prepare: enter\n");
 
 	/*
-	 * Reset timing (GPIO_ACTIVE_LOW):
-	 *   logical 1 = physical low  = assert reset
-	 *   logical 0 = physical high = release reset
+	 * Reset timing (GPIO_ACTIVE_HIGH):
+	 *   logical 1 = physical high = assert reset
+	 *   logical 0 = physical low  = release reset
 	 */
 	if (rpi_dsi_display->reset) {
-		dev_dbg(panel->dev, "prepare: assert reset (%lums low)\n",
+		dev_dbg(panel->dev, "prepare: assert reset (%lums high)\n",
 			rpi_dsi_display->desc->pwr_timing->reset_low);
 		gpiod_set_value_cansleep(rpi_dsi_display->reset, 1);
 		msleep(rpi_dsi_display->desc->pwr_timing->reset_low);

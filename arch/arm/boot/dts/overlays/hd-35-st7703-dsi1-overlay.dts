@@ -21,14 +21,14 @@
  *
  *  【显示控制】
  *    GPIO23        -> 屏 TE          (高有效, 帧同步)
- *    GPIO22        -> 屏 RESET       (低有效, 断言20ms -> 释放150ms)
- *    GPIO12/PWM0   -> 屏背光 PWM     (50kHz, 可调占空比)
+ *    GPIO22        -> 屏 RESET       (高有效, 断言20ms -> 释放150ms)
+ *    GPIO12/PWM0   -> 屏背光 PWM     (20kHz, 可调占空比)
  *
  *  【触摸 (I2C0)】
  *    GPIO44        -> 触摸 SDA0      (ALT1)
  *    GPIO45        -> 触摸 SCL0      (ALT1)
  *    GPIO20        -> 触摸 INT       (下降沿触发, 需外部上拉)
- *    GPIO26        -> 触摸 RST       (低有效)
+ *    GPIO26        -> 触摸 RST       (芯片低有效; DT 用 GPIO_ACTIVE_HIGH, goodix 约定)
  *
  * =============================================================================
  * I2C 总线拓扑
@@ -67,13 +67,15 @@
  *
  *   prepare_prev_first = true  (必须保留, 否则 -110 超时)
  *
- * 版本: v1.2  (2026-11-20, 补全结尾 }; , 修正驱动侧时序说明)
+ * 版本: v1.3  (2026-11-20, 注释按实际配置修正 + GPIO/IRQ/pinctrl 改用 dt-bindings 宏)
  * =============================================================================
  */
 
 /dts-v1/;
 /plugin/;
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/bcm2835.h>
 
 / {
 	compatible = "brcm,bcm2835";
@@ -97,7 +99,7 @@
 
 			backlight: backlight {
 				compatible = "pwm-backlight";
-				pwms = <&pwm 0 50000 0>;	/* PWM0(GPIO12), 20kHz */
+				pwms = <&pwm 0 50000 0>;	/* PWM0(GPIO12), 50000ns=20kHz, 正常极性 */
 				brightness-levels = <
 				0   1   2   3   4   5   6   7   8   9
 				10  11  12  13  14  15  16  17  18  19
@@ -137,10 +139,7 @@
 	 *
 	 *   pwm0_pins_12      : GPIO12 ALT0, PWM0
 	 *   i2c0_pins_44_45   : GPIO44/45 ALT1, I2C0
-	 *   touch_pins        : GPIO20 INT 输入, GPIO26 RST 输出
 	 *   panel_te_pins     : GPIO23 TE 输入
-	 *
-	 *   触摸 INT 需要外部上拉，所以 GPIO20 内部不拉。
 	 * ========================================================================= */
 	fragment@1 {
 		target = <&gpio>;
@@ -148,19 +147,19 @@
 
 			pwm0_pins_12: pwm0_pins_12 {
 				brcm,pins = <12>;
-				brcm,function = <4>;	/* ALT0 */
+				brcm,function = <BCM2835_FSEL_ALT0>;	/* ALT0 */
 			};
 
 			i2c0_pins_44_45: i2c0_pins_44_45 {
 				brcm,pins = <44 45>;
-				brcm,function = <5>;	/* ALT1 */
-				brcm,pull = <0 0>;		/* 外部上拉 */
+				brcm,function = <BCM2835_FSEL_ALT1>;			/* ALT1 */
+				brcm,pull = <BCM2835_PUD_OFF BCM2835_PUD_OFF>;	/* 外部上拉 */
 			};
 
 			panel_te_pins: panel_te_pins {
 				brcm,pins = <23>;
-				brcm,function = <0>;	/* 输入 */
-				brcm,pull = <0>;		/* 无上下拉 */
+				brcm,function = <BCM2835_FSEL_GPIO_IN>;			/* 输入 */
+				brcm,pull = <BCM2835_PUD_OFF>;					/* 无上下拉 */
 			};
 		};
 	};
@@ -200,13 +199,13 @@
 			panel@0 {
 				compatible = "hd,hd35074c30-h";
 				reg = <0>;
-				reset-gpios = <&gpio 22 GPIO_ACTIVE_LOW>;
+				reset-gpios = <&gpio 22 GPIO_ACTIVE_HIGH>;
 				backlight = <&backlight>;
 				power-supply = <&lcd_en>;
 				status = "okay";
 
 				/* mainline ST7703 不使用 TE；若自定义驱动需要，取消注释：
-				 * te-gpios = <&gpio 23 0>;	// GPIO23, ACTIVE_HIGH
+				 * te-gpios = <&gpio 23 GPIO_ACTIVE_HIGH>;	// GPIO23
 				 */
 				pinctrl-names = "default";
 				pinctrl-0 = <&panel_te_pins>;
@@ -245,7 +244,7 @@
 		target = <&i2c0_pins>;
 		__overlay__ {
 			brcm,pins = <44 45>;
-			brcm,function = <5>;	/* ALT1 */
+			brcm,function = <BCM2835_FSEL_ALT1>;	/* ALT1 */
 		};
 	};
 
@@ -285,7 +284,7 @@
 	};
 
 	/* ==================================================================
-	 * fragment@9: GPIO pinctrl 和 gpio-hog
+	 * fragment@9: 触摸 GPIO pinctrl
 	 *
 	 *   touch_pins:
 	 *     GPIO20  - 触摸 INT 输入, 上拉
@@ -297,8 +296,8 @@
 		__overlay__ {
 			touch_pins: touch_pins {
 				brcm,pins = <20 26>;
-				brcm,function = <0 1>;	/* GPIO20 input, GPIO26 output */
-				brcm,pull = <2 0>;		/* GPIO20 pull-up, GPIO26 no pull */
+				brcm,function = <BCM2835_FSEL_GPIO_IN BCM2835_FSEL_GPIO_OUT>;	/* GPIO20 input, GPIO26 output */
+				brcm,pull = <BCM2835_PUD_UP BCM2835_PUD_OFF>;		/* GPIO20 pull-up, GPIO26 no pull */
 			};
 		};
 	};
@@ -326,9 +325,9 @@
 				pinctrl-names = "default";
 				pinctrl-0 = <&touch_pins>;
 				interrupt-parent = <&gpio>;
-				interrupts = <20 2>;		/* GPIO20, falling edge */
-				reset-gpios = <&gpio 26 GPIO_ACTIVE_LOW>;
-				irq-gpios = <&gpio 20 GPIO_ACTIVE_HIGH>;
+				interrupts = <20 IRQ_TYPE_EDGE_FALLING>;	/* 下降沿 */
+				reset-gpios = <&gpio 26 GPIO_ACTIVE_HIGH>;	/* goodix 约定高有效, 芯片复位实际低有效 */
+				irq-gpios = <&gpio 20 GPIO_ACTIVE_HIGH>;	/* goodix 约定高有效 */
 				touchscreen-size-x = <640>;
 				touchscreen-size-y = <480>;
 				/* 若触摸方向与显示不一致, 可加入:
