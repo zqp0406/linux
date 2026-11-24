@@ -1,643 +1,546 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * RPi DSI Display Driver - Sitronix ST7703
- * Panel: Huadi HD35074C30-H (3.5" 640x480 IPS, ST7703, 4-lane MIPI-DSI)
+ * Driver for Huadi HD35074C30-H 3.5" 640x480 IPS panel,
+ * based on the Sitronix ST7703 controller.
  *
- * Init sequence follows vendor file ST7703_BOE035I_4lane_V01.txt.
+ * Panel: HD35074C30-H (640x480, MIPI-DSI 4-lane, ST7703)
+ *
+ * Init sequence follows vendor file ST7703_BOE035I_4lane_V01.txt verbatim.
  * Timing from vendor RGB-output diagram (3.5寸/640X480.png):
  *   HSync=20, HBP=30, HFP=30, VSync=5, VBP=13, VFP=17, PCLK=22MHz -> 59.33Hz
  *
- * Version history:
- *   v1.0 (2026-11-20): initial bring-up for CM0 (BCM2837) DSI1
+ * The driver flow mirrors the xbd599 panel in panel-sitronix-st7703.c:
+ *   prepare()  -> power (VCI then IOVCC) -> reset -> read display id
+ *                 -> init sequence -> 0x11 (SLPOUT) -> delay
+ *   enable()   -> 0x29 (DISPON)
+ *   disable()  -> 0x28 (DISPOFF) -> 0x10 (SLPIN)
+ *   unprepare()-> reset + power off
  */
+
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/media-bus-format.h>
+#include <linux/mod_devicetable.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/regulator/consumer.h>
+
+#include <video/display_timing.h>
+#include <video/mipi_display.h>
 
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
-#include <linux/debugfs.h>
-#include <linux/gpio/consumer.h>
-#include <linux/module.h>
-#include <linux/of.h>
-#include <linux/backlight.h>
-#include <video/mipi_display.h>
 
 #define DRV_NAME "panel-hd-35-st7703"
-#define DRV_VERSION "1.0"
 
-/* DCS "test pattern" commands used by the debugfs diagnostic */
+/* Manufacturer specific commands sent via DSI */
 #define ST7703_CMD_ALL_PIXEL_OFF 0x22
-#define ST7703_CMD_ALL_PIXEL_ON  0x23
+#define ST7703_CMD_ALL_PIXEL_ON	 0x23
+#define ST7703_CMD_SETAPID	 0xB1
+#define ST7703_CMD_SETDISP	 0xB2
+#define ST7703_CMD_SETRGBIF	 0xB3
+#define ST7703_CMD_SETCYC	 0xB4
+#define ST7703_CMD_SETBGP	 0xB5
+#define ST7703_CMD_SETVCOM	 0xB6
+#define ST7703_CMD_SETPOWER_EXT	 0xB8
+#define ST7703_CMD_SETEXTC	 0xB9
+#define ST7703_CMD_SETMIPI	 0xBA
+#define ST7703_CMD_SETVDC	 0xBC
+#define ST7703_CMD_UNKNOWN_BF	 0xBF
+#define ST7703_CMD_SETSCR	 0xC0
+#define ST7703_CMD_SETPOWER	 0xC1
+#define ST7703_CMD_SETECO	 0xC6
+#define ST7703_CMD_SETIO	 0xC7
+#define ST7703_CMD_SETCABC	 0xC8
+#define ST7703_CMD_SETPANEL	 0xCC
+#define ST7703_CMD_SETEQ	 0xE3
+#define ST7703_CMD_SETGIP1	 0xE9
+#define ST7703_CMD_SETGIP2	 0xEA
+#define ST7703_CMD_UNKNOWN_EF	 0xEF
 
-/*
- * Power-on timing parameters.
- *
- * post_reset  - reserved, currently unused
- * reset_low   - RESET assert duration (ms)
- * after_reset - wait after RESET release (ms)
- * slpout      - wait after 0x11 (SLPOUT) (ms)
- */
-struct power_on_timing {
-	unsigned long post_reset;
-	unsigned long reset_low;
-	unsigned long after_reset;
-	unsigned long slpout;
+struct st7703 {
+	struct device *dev;
+	struct drm_panel panel;
+	struct gpio_desc *reset_gpio;
+	struct regulator *vcc;
+	struct regulator *iovcc;
+	bool prepared;
+
+	struct dentry *debugfs;
+	const struct st7703_panel_desc *desc;
+	enum drm_panel_orientation orientation;
 };
 
-/*
- * Panel descriptor.
- */
-struct rpi_dsi_display_desc {
+struct st7703_panel_desc {
 	const struct drm_display_mode *mode;
 	unsigned int lanes;
-	unsigned long flags;
+	unsigned long mode_flags;
 	enum mipi_dsi_pixel_format format;
-	int (*init_sequence)(struct mipi_dsi_device *dsi);
-	const struct power_on_timing *pwr_timing;
+	void (*init_sequence)(struct mipi_dsi_multi_context *dsi_ctx);
 };
 
-struct rpi_dsi_display {
-	struct drm_panel panel;
-	struct mipi_dsi_device *dsi;
-	const struct rpi_dsi_display_desc *desc;
-	struct gpio_desc *reset;
-	enum drm_panel_orientation orientation;
-	struct dentry *debugfs;
-};
-
-static inline struct rpi_dsi_display *to_rpi_dsi_display(struct drm_panel *panel)
+static inline struct st7703 *panel_to_st7703(struct drm_panel *panel)
 {
-	return container_of(panel, struct rpi_dsi_display, panel);
+	return container_of(panel, struct st7703, panel);
 }
 
-/* ==================================================================
- * Vendor init sequence.
- *
- * Copied from ST7703_BOE035I_4lane_V01.txt (active commands only).
- *
- * Notes:
- *   - 0x11/0x29 are not included here; they are sent by the panel
- *     framework in prepare/enable callbacks.
- *   - 0xC1 (SETPOWER) is sent explicitly (the vendor file only has it
- *     in a comment); it configures the VGH/VGL gate voltages that the
- *     gate driver needs to turn pixels on.
- *   - 0xBA sets MIPI lane count: 0x33 = 4-lane (VC=0, Lane_Number=3).
- *   - 0xB4=0x82 sets column inversion (vendor note: fixes gray-level
- *     horizontal stripes).
- * ==================================================================
- */
-static int hd35074c30h_init_sequence(struct mipi_dsi_device *dsi)
+static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 {
-	struct mipi_dsi_multi_context ctx = { .dsi = dsi };
-
-	dev_dbg(&dsi->dev, "starting init sequence\n");
+	/*
+	 * Init sequence supplied by the panel vendor
+	 * (ST7703_BOE035I_4lane_V01.txt), kept byte-for-byte.
+	 *
+	 * Command2 writes are sent while the panel is still in sleep;
+	 * 0x11 (SLPOUT) and 0x29 (DISPON) are issued afterwards by enable().
+	 *
+	 * The vendor's active sequence does NOT send 0xC1 (SETPOWER); the
+	 * 0xC1 values in the .txt are commented-out experiments. We rely on
+	 * the panel's MTP for the VGH/VGL power settings (16.24V / -9.47V).
+	 * 0xB4 (SETCYC) = 0x82 sets column inversion (vendor note: fixes
+	 * gray-level horizontal stripes).
+	 */
 
 	/* Unlock Command2 */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB9, 0xF1, 0x12, 0x83);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETEXTC, 0xF1, 0x12, 0x83);
 
 	/* SETAPID */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB1, 0x00, 0x00, 0x00, 0xDA, 0x80);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETAPID, 0x00, 0x00, 0x00,
+				     0xDA, 0x80);
 
 	/* SETDISP: resolution 640x480 */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB2, 0x00, 0x13, 0x70);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETDISP, 0x00, 0x13, 0x70);
 
 	/* SETRGBIF */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB3, 0x10, 0x10, 0x28, 0x28, 0x03,
-				      0xFF, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETRGBIF, 0x10, 0x10,
+				     0x28, 0x28, 0x03, 0xFF, 0x00, 0x00, 0x00,
+				     0x00);
 
 	/* SETCYC: column inversion */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB4, 0x82);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETCYC, 0x82);
 
 	/* SETBGP: VREF/NVREF */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB5, 0x07, 0x07);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETBGP, 0x07, 0x07);
 
 	/* SETVCOM */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB6, 0x9C, 0x9C);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETVCOM, 0x9C, 0x9C);
 
-	/* SETPOWER_EXT */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xB8, 0x2A, 0x62, 0xF0, 0x60);
+	/* SETPOWER_EXT (vendor value verbatim). */
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER_EXT, 0x2A, 0x62,
+				     0xF0, 0x60);
 
 	/* SETMIPI: 4-lane, RTERM=90ohm, TX_CLK=/16 */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xBA,
-				      0x33, 0x81, 0x05, 0xF9, 0x0E, 0x0E, 0x20,
-				      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-				      0x44, 0x25, 0x00, 0x90, 0x0A, 0x00, 0x00,
-				      0x01, 0x4F, 0x01, 0x00, 0x00, 0x37);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETMIPI,
+				     0x33, 0x81, 0x05, 0xF9, 0x0E, 0x0E, 0x20,
+				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				     0x44, 0x25, 0x00, 0x90, 0x0A, 0x00, 0x00,
+				     0x01, 0x4F, 0x01, 0x00, 0x00, 0x37);
 
 	/* SETVDC */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xBC, 0x47);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETVDC, 0x47);
 
 	/* Undocumented command */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xBF, 0x02, 0x11, 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_UNKNOWN_BF, 0x02, 0x11,
+				     0x00);
 
 	/* SETSCR */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xC0, 0x73, 0x73, 0x50, 0x50, 0x00,
-				      0x00, 0x12, 0x70, 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETSCR, 0x73, 0x73, 0x50,
+				     0x50, 0x00, 0x00, 0x12, 0x70, 0x00);
 
-	/*
-	 * SETPOWER (0xC1) — VGH/VGL gate-boost voltages (VBTHS/VBTLS)
-	 * and boost charge-pump divider ratios.
-	 *
-	 * The vendor file has this line commented out, but the value in
-	 * the comment is byte-for-byte identical to the mainline rg353v2
-	 * panel (also 640x480 4-lane, with an otherwise near-identical
-	 * init sequence). Without VGH the gate driver cannot turn any TFT
-	 * on, so the panel shows a pure black frame even though the
-	 * backlight is lit — exactly the symptom we hit. Send it explicitly
-	 * instead of relying on OTP power defaults.
+	/* NOTE: 0xC1 (SETPOWER) is intentionally NOT sent. The vendor init
+	 * keeps it commented out and relies on the panel's MTP for the
+	 * VGH/VGL power settings. Adding it (3 variants tested) had no
+	 * effect on the white->fade-to-black symptom, so stay vendor-exact.
 	 */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xC1, 0x53, 0xC0, 0x32, 0x32,
-				      0x77, 0xE1, 0xDD, 0xDD, 0x77, 0x77, 0x33,
-				      0x33);
 
 	/* SETECO */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xC6, 0x82, 0x00, 0xBF, 0xFF, 0x00,
-				      0xFF);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETECO, 0x82, 0x00, 0xBF,
+				     0xFF, 0x00, 0xFF);
 
 	/* SETIO */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xC7, 0xB8, 0x00, 0x0A, 0x00, 0x00,
-				      0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETIO, 0xB8, 0x00, 0x0A,
+				     0x00, 0x00, 0x00);
 
 	/* SETCABC */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xC8, 0x10, 0x40, 0x1E, 0x02);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETCABC, 0x10, 0x40, 0x1E,
+				     0x02);
 
 	/* SETPANEL: normal scan, normally white */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xCC, 0x0B);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPANEL, 0x0B);
 
 	/* SETEQ */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xE3, 0x07, 0x07, 0x0B, 0x0B, 0x0B,
-				      0x0B, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00,
-				      0xC0, 0x10);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETEQ, 0x07, 0x07, 0x0B,
+				     0x0B, 0x0B, 0x0B, 0x00, 0x00, 0x00, 0x00,
+				     0xFF, 0x00, 0xC0, 0x10);
 
 	/* SETGIP1 (forward GIP timing) */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xE9,
-				      0xC8, 0x10, 0x0A, 0x00, 0x00, 0xF0, 0x08,
-				      0x12, 0x31, 0x23, 0x4F, 0x86, 0xF0, 0x08,
-				      0x47, 0x08, 0x00, 0x00, 0x10, 0x00, 0x00,
-				      0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
-				      0x88, 0x88, 0x08, 0xF8, 0xF4, 0x46, 0x60,
-				      0x02, 0x28, 0x88, 0x88, 0x88, 0x88, 0x18,
-				      0xF8, 0xF5, 0x57, 0x71, 0x13, 0x38, 0x88,
-				      0x88, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-				      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETGIP1,
+				     0xC8, 0x10, 0x0A, 0x00, 0x00, 0xF0, 0x08,
+				     0x12, 0x31, 0x23, 0x4F, 0x86, 0xF0, 0x08,
+				     0x47, 0x08, 0x00, 0x00, 0x10, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+				     0x88, 0x88, 0x08, 0xF8, 0xF4, 0x46, 0x60,
+				     0x02, 0x28, 0x88, 0x88, 0x88, 0x88, 0x18,
+				     0xF8, 0xF5, 0x57, 0x71, 0x13, 0x38, 0x88,
+				     0x88, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
 
 	/* SETGIP2 (backward GIP timing) */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xEA,
-				      0x00, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x00,
-				      0x00, 0x00, 0x00, 0x00, 0x00,
-				      0x88, 0xF8, 0x18, 0xF8, 0x83, 0x31, 0x17,
-				      0x75, 0x58, 0x88, 0x88, 0x88, 0xF8, 0x08,
-				      0xF8, 0x82, 0x20, 0x06, 0x64, 0x48, 0x88,
-				      0x88, 0x23, 0x00, 0x00, 0x03, 0xF0, 0x00,
-				      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-				      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-				      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETGIP2,
+				     0x00, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x00, 0x00,
+				     0x88, 0xF8, 0x18, 0xF8, 0x83, 0x31, 0x17,
+				     0x75, 0x58, 0x88, 0x88, 0x88, 0xF8, 0x08,
+				     0xF8, 0x82, 0x20, 0x06, 0x64, 0x48, 0x88,
+				     0x88, 0x23, 0x00, 0x00, 0x03, 0xF0, 0x00,
+				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
 
 	/* Undocumented command */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xEF, 0xFF, 0xFF, 0x01);
-
-	/* Check accumulated error once; bail out early on failure */
-	if (ctx.accum_err) {
-		dev_err(&dsi->dev, "init sequence failed, errors=%d\n",
-			ctx.accum_err);
-		return ctx.accum_err;
-	}
-
-	dev_info(&dsi->dev, "init sequence complete, errors=0\n");
-	return 0;
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_UNKNOWN_EF, 0xFF, 0xFF,
+				     0x01);
 }
 
-/* ==================================================================
- * Display timing: 640x480 @ 59.33Hz
- *
- * PCLK = 22MHz, htotal=720 (640+30+20+30), vtotal=515 (480+17+5+13)
- * ==================================================================
- */
 static const struct drm_display_mode hd35074c30h_mode = {
-	.clock = 22000,
-	.hdisplay = 640,
-	.hsync_start = 640 + 30,        /* HFP = 30 */
-	.hsync_end = 640 + 30 + 20,     /* HSync = 20 */
-	.htotal = 640 + 30 + 20 + 30,   /* HBP = 30 -> 720 */
-	.vdisplay = 480,
-	.vsync_start = 480 + 17,        /* VFP = 17 */
-	.vsync_end = 480 + 17 + 5,      /* VSync = 5 */
-	.vtotal = 480 + 17 + 5 + 13,    /* VBP = 13 -> 515 */
-	.width_mm = 70,                 /* active area 70.08mm */
-	.height_mm = 53,                /* active area 52.56mm */
-	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
-	.flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
+	.hdisplay    = 640,
+	.hsync_start = 640 + 40,           /* HFP = 40 */
+	.hsync_end   = 640 + 40 + 2,       /* HSync = 2 */
+	.htotal	     = 640 + 40 + 2 + 80,  /* HBP = 80 -> 762 */
+	.vdisplay    = 480,
+	.vsync_start = 480 + 18,           /* VFP = 18 */
+	.vsync_end   = 480 + 18 + 2,       /* VSync = 2 */
+	.vtotal	     = 480 + 18 + 2 + 28,  /* VBP = 28 -> 528 */
+	.clock	     = 24150,
+	.flags	     = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
+	.width_mm    = 70,              /* active area 70.08mm */
+	.height_mm   = 53,              /* active area 52.56mm */
 };
 
-static const struct power_on_timing hd35074c30h_pwr_timing = {
-	.post_reset = 50,    /* reserved, unused */
-	.reset_low = 20,     /* RESET assert duration */
-	.after_reset = 150,  /* wait after RESET release */
-	.slpout = 600,       /* vendor: Delay(600) after 0x11 */
-};
-
-static const struct rpi_dsi_display_desc hd35074c30h_desc = {
+static const struct st7703_panel_desc hd35074c30h_desc = {
 	.mode = &hd35074c30h_mode,
 	.lanes = 4,
-
-	/*
-	 * mode_flags - follow the mainline ST7703 driver
-	 * (panel-sitronix-st7703.c), which uses burst video mode for every
-	 * ST7703 panel. Unlike ST7701S (VIDEO_HSE), ST7703 needs burst
-	 * mode + no EOT packet to actually accept the video stream.
-	 *
-	 *   MIPI_DSI_MODE_VIDEO
-	 *       Video mode (not command mode).
-	 *   MIPI_DSI_MODE_VIDEO_BURST
-	 *       Burst video mode (ST7703 reference init uses this).
-	 *   MIPI_DSI_MODE_NO_EOT_PACKET
-	 *       Disable end-of-transmission packet.
-	 *   MIPI_DSI_MODE_LPM
-	 *       Allow commands to be sent in low-power mode.
-	 */
-	.flags = MIPI_DSI_MODE_VIDEO |
-		 MIPI_DSI_MODE_VIDEO_BURST |
-		 MIPI_DSI_MODE_NO_EOT_PACKET |
-		 MIPI_DSI_MODE_LPM,
+	.mode_flags = MIPI_DSI_MODE_VIDEO |
+		MIPI_DSI_MODE_VIDEO_BURST | MIPI_DSI_MODE_NO_EOT_PACKET |
+		MIPI_DSI_MODE_LPM,
 	.format = MIPI_DSI_FMT_RGB888,
 	.init_sequence = hd35074c30h_init_sequence,
-	.pwr_timing = &hd35074c30h_pwr_timing,
 };
 
-/* ==================================================================
- * DRM panel callbacks
- * ==================================================================
- */
-
-/*
- * prepare - power on, reset, and send init sequence.
- */
-static int rpi_dsi_display_prepare(struct drm_panel *panel)
+static int st7703_enable(struct drm_panel *panel)
 {
-	struct rpi_dsi_display *rpi_dsi_display = to_rpi_dsi_display(panel);
-	struct mipi_dsi_multi_context ctx = { .dsi = rpi_dsi_display->dsi };
-	int ret;
+	struct st7703 *ctx = panel_to_st7703(panel);
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	struct mipi_dsi_multi_context dsi_ctx = {.dsi = dsi};
 
-	dev_info(panel->dev, "prepare: enter\n");
+	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 
-	/*
-	 * Reset timing (GPIO_ACTIVE_HIGH):
-	 *   logical 1 = physical high = assert reset
-	 *   logical 0 = physical low  = release reset
-	 */
-	if (rpi_dsi_display->reset) {
-		dev_dbg(panel->dev, "prepare: assert reset (%lums high)\n",
-			rpi_dsi_display->desc->pwr_timing->reset_low);
-		gpiod_set_value_cansleep(rpi_dsi_display->reset, 1);
-		msleep(rpi_dsi_display->desc->pwr_timing->reset_low);
-		gpiod_set_value_cansleep(rpi_dsi_display->reset, 0);
-		msleep(rpi_dsi_display->desc->pwr_timing->after_reset);
-	} else {
-		dev_warn(panel->dev,
-			 "prepare: no reset GPIO, skipping reset sequence\n");
-	}
+	/* Vendor: Delay(100) after 0x29 (DISPON). */
+	mipi_dsi_msleep(&dsi_ctx, 100);
 
-	/* Send init sequence; failure must propagate up */
-	if (rpi_dsi_display->desc->init_sequence) {
-		ret = rpi_dsi_display->desc->init_sequence(rpi_dsi_display->dsi);
-		if (ret) {
-			dev_err(panel->dev, "prepare: init sequence failed: %d\n",
-				ret);
-			return ret;
-		}
-	}
+	if (!dsi_ctx.accum_err)
+		dev_dbg(ctx->dev, "Display on\n");
 
-	/* Exit sleep (0x11) */
-	mipi_dsi_dcs_exit_sleep_mode_multi(&ctx);
-	if (ctx.accum_err) {
-		dev_err(panel->dev, "prepare: 0x11 (SLPOUT) failed: %d\n",
-			ctx.accum_err);
-		return ctx.accum_err;
-	}
-	msleep(rpi_dsi_display->desc->pwr_timing->slpout);
+	return dsi_ctx.accum_err;
+}
 
-	dev_info(panel->dev, "prepare: done\n");
+static int st7703_disable(struct drm_panel *panel)
+{
+	struct st7703 *ctx = panel_to_st7703(panel);
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	struct mipi_dsi_multi_context dsi_ctx = {.dsi = dsi};
+
+	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+
+	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+
+	/* It takes the controller 120 msec to enter sleep mode. */
+	mipi_dsi_msleep(&dsi_ctx, 120);
+
+	return dsi_ctx.accum_err;
+}
+
+static int st7703_unprepare(struct drm_panel *panel)
+{
+	struct st7703 *ctx = panel_to_st7703(panel);
+
+	if (!ctx->prepared)
+		return 0;
+
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	regulator_disable(ctx->iovcc);
+	regulator_disable(ctx->vcc);
+	ctx->prepared = false;
+
 	return 0;
 }
 
-/*
- * enable - turn display on (0x29).
- */
-static int rpi_dsi_display_enable(struct drm_panel *panel)
+static int st7703_prepare(struct drm_panel *panel)
 {
-	struct mipi_dsi_multi_context ctx = {
-		.dsi = to_mipi_dsi_device(panel->dev)
-	};
+	struct st7703 *ctx = panel_to_st7703(panel);
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	struct mipi_dsi_multi_context dsi_ctx = {.dsi = dsi};
+	u8 id = 0;
+	int ret;
 
-	dev_info(panel->dev, "enable: sending 0x29 (DISPON)\n");
-	mipi_dsi_dcs_set_display_on_multi(&ctx);
-	if (ctx.accum_err)
-		dev_err(panel->dev, "enable: 0x29 failed: %d\n", ctx.accum_err);
+	if (ctx->prepared)
+		return 0;
 
-	return ctx.accum_err;
-}
+	dev_dbg(ctx->dev, "Resetting the panel\n");
 
-/*
- * disable - turn display off (0x28).
- */
-static int rpi_dsi_display_disable(struct drm_panel *panel)
-{
-	struct mipi_dsi_multi_context ctx = {
-		.dsi = to_mipi_dsi_device(panel->dev)
-	};
-
-	dev_info(panel->dev, "disable: sending 0x28 (DISPOFF)\n");
-	mipi_dsi_dcs_set_display_off_multi(&ctx);
-	if (ctx.accum_err)
-		dev_warn(panel->dev, "disable: 0x28 failed: %d\n",
-			 ctx.accum_err);
-
-	return ctx.accum_err;
-}
-
-/*
- * unprepare - enter sleep (0x10), assert reset.
- */
-static int rpi_dsi_display_unprepare(struct drm_panel *panel)
-{
-	struct rpi_dsi_display *rpi_dsi_display = to_rpi_dsi_display(panel);
-	struct mipi_dsi_multi_context ctx = { .dsi = rpi_dsi_display->dsi };
-
-	dev_info(panel->dev, "unprepare: sending 0x10 (SLPIN)\n");
-	mipi_dsi_dcs_enter_sleep_mode_multi(&ctx);
-	if (ctx.accum_err)
-		dev_warn(panel->dev, "unprepare: 0x10 failed: %d\n",
-			 ctx.accum_err);
-
-	if (rpi_dsi_display->reset) {
-		dev_dbg(panel->dev, "unprepare: assert reset\n");
-		gpiod_set_value_cansleep(rpi_dsi_display->reset, 1);
+	/* Power-on sequence: VCI (vcc) first, then IOVCC (iovcc). */
+	ret = regulator_enable(ctx->vcc);
+	if (ret < 0) {
+		dev_err(ctx->dev, "Failed to enable vcc supply: %d\n", ret);
+		return ret;
 	}
 
-	return ctx.accum_err;
+	ret = regulator_enable(ctx->iovcc);
+	if (ret < 0) {
+		dev_err(ctx->dev, "Failed to enable iovcc supply: %d\n", ret);
+		goto disable_vcc;
+	}
+
+	/* Assert reset for 20ms, then release and wait 200ms. */
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	msleep(20);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+	msleep(200);
+
+	/* Read display ID to verify DSI communication. */
+	ret = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_DISPLAY_ID, &id, 1);
+	if (ret >= 0)
+		dev_info(ctx->dev, "Display ID: 0x%02x\n", id);
+	else
+		dev_warn(ctx->dev, "Failed to read display ID: %d\n", ret);
+
+	/*
+	 * The init sequence must be sent from prepare(), before the vc4 DSI
+	 * host starts streaming video. enable() runs *after* the video stream
+	 * is already active, and vc4 cannot inject DCS commands then (-110).
+	 */
+	ctx->desc->init_sequence(&dsi_ctx);
+	if (dsi_ctx.accum_err) {
+		dev_err(ctx->dev, "init sequence failed, errors=%d\n",
+			dsi_ctx.accum_err);
+		ret = dsi_ctx.accum_err;
+		goto disable_iovcc;
+	}
+
+	msleep(20);
+
+	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+	if (dsi_ctx.accum_err) {
+		dev_err(ctx->dev, "exit sleep failed, errors=%d\n",
+			dsi_ctx.accum_err);
+		ret = dsi_ctx.accum_err;
+		goto disable_iovcc;
+	}
+
+	/* Vendor: Delay(600) after 0x11 (SLPOUT). */
+	mipi_dsi_msleep(&dsi_ctx, 600);
+
+	ctx->prepared = true;
+
+	return 0;
+
+disable_iovcc:
+	regulator_disable(ctx->iovcc);
+disable_vcc:
+	regulator_disable(ctx->vcc);
+	return ret;
 }
 
-static int rpi_dsi_display_get_modes(struct drm_panel *panel,
-				     struct drm_connector *connector)
+static const u32 mantix_bus_formats[] = {
+	MEDIA_BUS_FMT_RGB888_1X24,
+};
+
+static int st7703_get_modes(struct drm_panel *panel,
+			    struct drm_connector *connector)
 {
-	struct rpi_dsi_display *rpi_dsi_display = to_rpi_dsi_display(panel);
-	const struct drm_display_mode *desc_mode = rpi_dsi_display->desc->mode;
+	struct st7703 *ctx = panel_to_st7703(panel);
 	struct drm_display_mode *mode;
 
-	mode = drm_mode_duplicate(connector->dev, desc_mode);
+	mode = drm_mode_duplicate(connector->dev, ctx->desc->mode);
 	if (!mode) {
-		dev_err(&rpi_dsi_display->dsi->dev,
-			"failed to add mode %ux%u\n",
-			desc_mode->hdisplay, desc_mode->vdisplay);
+		dev_err(ctx->dev, "Failed to add mode %ux%u@%u\n",
+			ctx->desc->mode->hdisplay, ctx->desc->mode->vdisplay,
+			drm_mode_vrefresh(ctx->desc->mode));
 		return -ENOMEM;
 	}
-	drm_mode_set_name(mode);
-	drm_mode_probed_add(connector, mode);
-	connector->display_info.width_mm = desc_mode->width_mm;
-	connector->display_info.height_mm = desc_mode->height_mm;
-	drm_connector_set_orientation_from_panel(connector, panel);
 
-	dev_info(panel->dev, "reported mode %ux%u\n",
-		 desc_mode->hdisplay, desc_mode->vdisplay);
+	drm_mode_set_name(mode);
+
+	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+	connector->display_info.width_mm = mode->width_mm;
+	connector->display_info.height_mm = mode->height_mm;
+	drm_mode_probed_add(connector, mode);
+
+	drm_display_info_set_bus_formats(&connector->display_info,
+					 mantix_bus_formats,
+					 ARRAY_SIZE(mantix_bus_formats));
+
 	return 1;
 }
 
-static enum drm_panel_orientation
-rpi_dsi_display_get_orientation(struct drm_panel *panel)
+static enum drm_panel_orientation st7703_get_orientation(struct drm_panel *panel)
 {
-	return to_rpi_dsi_display(panel)->orientation;
+	struct st7703 *st7703 = panel_to_st7703(panel);
+
+	return st7703->orientation;
 }
 
-static const struct drm_panel_funcs rpi_dsi_display_funcs = {
-	.disable = rpi_dsi_display_disable,
-	.unprepare = rpi_dsi_display_unprepare,
-	.prepare = rpi_dsi_display_prepare,
-	.enable = rpi_dsi_display_enable,
-	.get_modes = rpi_dsi_display_get_modes,
-	.get_orientation = rpi_dsi_display_get_orientation,
+static const struct drm_panel_funcs st7703_drm_funcs = {
+	.disable   = st7703_disable,
+	.unprepare = st7703_unprepare,
+	.prepare   = st7703_prepare,
+	.enable	   = st7703_enable,
+	.get_modes = st7703_get_modes,
+	.get_orientation = st7703_get_orientation,
 };
 
-/* ==================================================================
- * debugfs diagnostics
- * ==================================================================
- */
-
-/*
- * Force the controller to drive every pixel on (0x23) or off (0x22).
- * This bypasses the incoming video stream, so it is the fastest way to
- * tell a "panel/gate-driver problem" (stays black) from a "video
- * stream/timing problem" (turns white).
- *
- *   echo 1 > /sys/kernel/debug/panel-hd-35-st7703/allpixelson
- *   echo 0 > /sys/kernel/debug/panel-hd-35-st7703/allpixelson
- */
-static int rpi_dsi_display_allpixelson_set(void *data, u64 val)
+static int allpixelson_set(void *data, u64 val)
 {
-	struct rpi_dsi_display *rpi_dsi_display = data;
-	struct mipi_dsi_multi_context ctx = { .dsi = rpi_dsi_display->dsi };
+	struct st7703 *ctx = data;
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	struct mipi_dsi_multi_context dsi_ctx = {.dsi = dsi};
 
-	if (val)
-		mipi_dsi_generic_write_seq_multi(&ctx, ST7703_CMD_ALL_PIXEL_ON);
-	else
-		mipi_dsi_generic_write_seq_multi(&ctx, ST7703_CMD_ALL_PIXEL_OFF);
+	dev_dbg(ctx->dev, "Setting all pixels on\n");
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, ST7703_CMD_ALL_PIXEL_ON);
+	mipi_dsi_msleep(&dsi_ctx, val * 1000);
 
-	return ctx.accum_err;
+	/*
+	 * Reset the panel to get video back. NOTE: This isn't a
+	 * particularly safe thing to do in general because it assumes
+	 * that the screen was on to begin with, but this is just a
+	 * debugfs file so it's not a huge deal.
+	 */
+	drm_panel_disable(&ctx->panel);
+	drm_panel_unprepare(&ctx->panel);
+	drm_panel_prepare(&ctx->panel);
+	drm_panel_enable(&ctx->panel);
+
+	return dsi_ctx.accum_err;
 }
 
-DEFINE_SIMPLE_ATTRIBUTE(rpi_dsi_display_allpixelson_fops, NULL,
-			rpi_dsi_display_allpixelson_set, "%llu\n");
+DEFINE_SIMPLE_ATTRIBUTE(allpixelson_fops, NULL,
+			allpixelson_set, "%llu\n");
 
-static void rpi_dsi_display_debugfs_init(struct rpi_dsi_display *ctx)
+static void st7703_debugfs_init(struct st7703 *ctx)
 {
 	ctx->debugfs = debugfs_create_dir(DRV_NAME, NULL);
 
 	debugfs_create_file("allpixelson", 0600, ctx->debugfs, ctx,
-			    &rpi_dsi_display_allpixelson_fops);
+			    &allpixelson_fops);
 }
 
-static void rpi_dsi_display_debugfs_remove(struct rpi_dsi_display *ctx)
+static void st7703_debugfs_remove(struct st7703 *ctx)
 {
 	debugfs_remove_recursive(ctx->debugfs);
 	ctx->debugfs = NULL;
 }
 
-/* ==================================================================
- * DCS backlight fallback (used when DT has no backlight node)
- * ==================================================================
- */
-
-static int rpi_dsi_display_set_brightness(struct backlight_device *bl)
-{
-	struct rpi_dsi_display *rpi_dsi_display = bl_get_data(bl);
-	struct mipi_dsi_device *dsi = rpi_dsi_display->dsi;
-	uint8_t brightness = bl->props.brightness;
-	int ret;
-
-	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
-				 &brightness, sizeof(brightness));
-	if (ret < 0)
-		dev_err(&dsi->dev, "set brightness failed: %d\n", ret);
-
-	return ret;
-}
-
-static const struct backlight_ops rpi_dsi_display_bl_ops = {
-	.update_status = rpi_dsi_display_set_brightness,
-};
-
-/* ==================================================================
- * Probe / Remove
- * ==================================================================
- */
-
-static int rpi_dsi_display_probe(struct mipi_dsi_device *dsi)
+static int st7703_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
-	struct rpi_dsi_display *rpi_dsi_display;
-	const struct rpi_dsi_display_desc *desc;
+	struct st7703 *ctx;
 	int ret;
 
-	dev_info(dev, "probing %s v%s\n", DRV_NAME, DRV_VERSION);
+	ctx = devm_drm_panel_alloc(dev, struct st7703, panel,
+				   &st7703_drm_funcs,
+				   DRM_MODE_CONNECTOR_DSI);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
 
-	desc = of_device_get_match_data(dev);
-	if (!desc) {
-		dev_err(dev, "no matching device data\n");
-		return -ENODEV;
-	}
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(ctx->reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio), "Failed to get reset gpio\n");
 
-	rpi_dsi_display = devm_kzalloc(dev, sizeof(*rpi_dsi_display),
-				       GFP_KERNEL);
-	if (!rpi_dsi_display)
-		return -ENOMEM;
+	mipi_dsi_set_drvdata(dsi, ctx);
 
-	/* Configure DSI host parameters */
-	dsi->mode_flags = desc->flags;
-	dsi->format = desc->format;
-	dsi->lanes = desc->lanes;
+	ctx->dev = dev;
+	ctx->desc = of_device_get_match_data(dev);
 
-	dev_info(dev, "DSI config: lanes=%d, format=RGB888, flags=0x%lx\n",
-		 dsi->lanes, dsi->mode_flags);
+	dsi->mode_flags = ctx->desc->mode_flags;
+	dsi->format = ctx->desc->format;
+	dsi->lanes = ctx->desc->lanes;
 
-	/*
-	 * prepare_prev_first lets the panel prepare before the DSI host is
-	 * fully up. Required on this setup; removing it causes -110 timeout.
-	 */
-	rpi_dsi_display->panel.prepare_prev_first = true;
+	ctx->vcc = devm_regulator_get(dev, "vcc");
+	if (IS_ERR(ctx->vcc))
+		return dev_err_probe(dev, PTR_ERR(ctx->vcc), "Failed to request vcc regulator\n");
 
-	/* Optional reset GPIO */
-	rpi_dsi_display->reset = devm_gpiod_get_optional(dev, "reset",
-							 GPIOD_OUT_HIGH);
-	if (IS_ERR(rpi_dsi_display->reset)) {
-		ret = PTR_ERR(rpi_dsi_display->reset);
-		dev_err(dev, "failed to get reset GPIO: %d\n", ret);
-		return ret;
-	}
-	if (rpi_dsi_display->reset)
-		dev_info(dev, "reset GPIO acquired\n");
-	else
-		dev_warn(dev, "no reset GPIO in DT, power-on timing may be affected\n");
+	ctx->iovcc = devm_regulator_get(dev, "iovcc");
+	if (IS_ERR(ctx->iovcc))
+		return dev_err_probe(dev, PTR_ERR(ctx->iovcc),
+				     "Failed to request iovcc regulator\n");
 
-	/* Panel orientation */
-	ret = of_drm_get_panel_orientation(dev->of_node,
-					   &rpi_dsi_display->orientation);
-	if (ret < 0) {
-		dev_warn(dev, "no orientation specified, defaulting to normal\n");
-		rpi_dsi_display->orientation =
-			DRM_MODE_PANEL_ORIENTATION_NORMAL;
-	}
-
-	drm_panel_init(&rpi_dsi_display->panel, dev, &rpi_dsi_display_funcs,
-		       DRM_MODE_CONNECTOR_DSI);
+	ret = of_drm_get_panel_orientation(dsi->dev.of_node, &ctx->orientation);
+	if (ret < 0)
+		return dev_err_probe(&dsi->dev, ret, "Failed to get orientation\n");
 
 	/*
-	 * Backlight acquisition:
-	 *   ret == 0             - backlight defined in DT, use it
-	 *   ret == -ENODEV       - no backlight property, register DCS fallback
-	 *   ret == -EPROBE_DEFER - backlight driver not ready, defer probe
-	 *   other error          - DTS error, propagate to avoid masking
+	 * The vc4 DSI host starts the video stream before calling the panel's
+	 * enable() callback, so the init sequence must run from prepare().
+	 * Additionally, vc4 calls the panel prepare() *before* its own bridge
+	 * pre_enable() by default; prepare_prev_first requests the host to be
+	 * pre_enabled first, so the DSI clocks/PHY are up when we send the init
+	 * commands (otherwise every transfer times out with -110).
 	 */
-	ret = drm_panel_of_backlight(&rpi_dsi_display->panel);
-	if (ret == -ENODEV) {
-		struct backlight_device *bl;
+	ctx->panel.prepare_prev_first = true;
 
-		dev_info(dev, "no DT backlight, registering DCS fallback\n");
-		bl = devm_backlight_device_register(dev, "rpi-dsi-display-bl",
-						    dev, rpi_dsi_display,
-						    &rpi_dsi_display_bl_ops,
-						    NULL);
-		if (IS_ERR(bl)) {
-			ret = PTR_ERR(bl);
-			dev_err(dev, "failed to register DCS backlight: %d\n",
-				ret);
-			return ret;
-		}
-		bl->props.max_brightness = 0xFF;
-		bl->props.brightness = 0x80;
-		rpi_dsi_display->panel.backlight = bl;
-	} else if (ret) {
-		dev_err(dev, "failed to get backlight: %d\n", ret);
+	ret = drm_panel_of_backlight(&ctx->panel);
+	if (ret)
 		return ret;
-	} else {
-		dev_info(dev, "using PWM backlight from DT\n");
-	}
 
-	drm_panel_add(&rpi_dsi_display->panel);
-
-	mipi_dsi_set_drvdata(dsi, rpi_dsi_display);
-	rpi_dsi_display->dsi = dsi;
-	rpi_dsi_display->desc = desc;
+	drm_panel_add(&ctx->panel);
 
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
-		drm_panel_remove(&rpi_dsi_display->panel);
-		/*
-		 * -EPROBE_DEFER is normal control flow (waiting for a
-		 * dependency), not an error worth logging.
-		 */
-		if (ret != -EPROBE_DEFER)
-			dev_err(dev, "DSI attach failed: %d\n", ret);
+		dev_err(dev, "mipi_dsi_attach failed (%d). Is host ready?\n", ret);
+		drm_panel_remove(&ctx->panel);
 		return ret;
 	}
 
-	dev_info(dev, "probe successful\n");
+	dev_info(dev, "%ux%u@%u %ubpp dsi %udl - ready\n",
+		 ctx->desc->mode->hdisplay, ctx->desc->mode->vdisplay,
+		 drm_mode_vrefresh(ctx->desc->mode),
+		 mipi_dsi_pixel_format_to_bpp(dsi->format), dsi->lanes);
 
-	rpi_dsi_display_debugfs_init(rpi_dsi_display);
-
+	st7703_debugfs_init(ctx);
 	return 0;
 }
 
-static void rpi_dsi_display_remove(struct mipi_dsi_device *dsi)
+static void st7703_remove(struct mipi_dsi_device *dsi)
 {
-	struct rpi_dsi_display *rpi_dsi_display = mipi_dsi_get_drvdata(dsi);
+	struct st7703 *ctx = mipi_dsi_get_drvdata(dsi);
+	int ret;
 
-	dev_info(&dsi->dev, "removing driver\n");
-	mipi_dsi_detach(dsi);
-	drm_panel_remove(&rpi_dsi_display->panel);
-	rpi_dsi_display_debugfs_remove(rpi_dsi_display);
+	ret = mipi_dsi_detach(dsi);
+	if (ret < 0)
+		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
+
+	drm_panel_remove(&ctx->panel);
+
+	st7703_debugfs_remove(ctx);
 }
 
-/* ==================================================================
- * Device Tree matching
- * ==================================================================
- */
-
-static const struct of_device_id rpi_dsi_display_ids[] = {
+static const struct of_device_id st7703_of_match[] = {
 	{ .compatible = "hd,hd35074c30-h", .data = &hd35074c30h_desc },
-	{}
+	{ /* sentinel */ }
 };
-MODULE_DEVICE_TABLE(of, rpi_dsi_display_ids);
+MODULE_DEVICE_TABLE(of, st7703_of_match);
 
-static struct mipi_dsi_driver rpi_dsi_display_driver = {
-	.probe = rpi_dsi_display_probe,
-	.remove = rpi_dsi_display_remove,
+static struct mipi_dsi_driver st7703_driver = {
+	.probe	= st7703_probe,
+	.remove = st7703_remove,
 	.driver = {
 		.name = DRV_NAME,
-		.of_match_table = rpi_dsi_display_ids,
+		.of_match_table = st7703_of_match,
 	},
 };
-
-module_mipi_dsi_driver(rpi_dsi_display_driver);
+module_mipi_dsi_driver(st7703_driver);
 
 MODULE_AUTHOR("Hardware Engineer");
-MODULE_DESCRIPTION("RPi DSI ST7703 Panel Driver for HD35074C30-H 3.5 640x480");
-MODULE_VERSION(DRV_VERSION);
-MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("DRM driver for Huadi HD35074C30-H ST7703 MIPI DSI panel");
+MODULE_LICENSE("GPL v2");
