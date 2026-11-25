@@ -97,6 +97,22 @@
 				/* 无 gpio：背光电源常开，仅由 PWM0 调光 */
 			};
 
+			vcc_3v3: regulator-3v3 {
+				compatible = "regulator-fixed";
+				regulator-name = "vcc_3v3";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+			};
+			
+			vcc_1v8: regulator-1v8 {
+				compatible = "regulator-fixed";
+				regulator-name = "vcc_1v8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+			};
+
 			backlight: backlight {
 				compatible = "pwm-backlight";
 				pwms = <&pwm 0 50000 0>;	/* PWM0(GPIO12), 50000ns=20kHz, 正常极性 */
@@ -201,7 +217,8 @@
 				reg = <0>;
 				reset-gpios = <&gpio 22 GPIO_ACTIVE_HIGH>;
 				backlight = <&backlight>;
-				power-supply = <&lcd_en>;
+				vcc-supply = <&vcc_3v3>;	/* VCI 3.3V */
+				iovcc-supply = <&vcc_1v8>;	/* IOVCC 1.8V */
 				status = "okay";
 
 				/* mainline ST7703 不使用 TE；若自定义驱动需要，取消注释：

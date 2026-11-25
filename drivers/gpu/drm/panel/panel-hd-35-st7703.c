@@ -148,11 +148,13 @@ static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETSCR, 0x73, 0x73, 0x50,
 				     0x50, 0x00, 0x00, 0x12, 0x70, 0x00);
 
-	/* NOTE: 0xC1 (SETPOWER) is intentionally NOT sent. The vendor init
-	 * keeps it commented out and relies on the panel's MTP for the
-	 * VGH/VGL power settings. Adding it (3 variants tested) had no
-	 * effect on the white->fade-to-black symptom, so stay vendor-exact.
-	 */
+	/* SETPOWER: vendor commented value #2 (VGH=16.24V, VGL=-9.47V).
+	 * The panel's OTP is blank (manufacturer ID = 38/21/1F, not 83/12/F1),
+	 * so the MTP default for VGH/VGL is invalid and must be set explicitly
+	 * here or the gate drive collapses -> white fades to black. */
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER, 0x25, 0xC0,
+				     0x32, 0x32, 0x77, 0xE4, 0xFF, 0xFF,
+				     0xCC, 0xCC, 0x77, 0x77);
 
 	/* SETECO */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETECO, 0x82, 0x00, 0xBF,
@@ -205,14 +207,14 @@ static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 
 static const struct drm_display_mode hd35074c30h_mode = {
 	.hdisplay    = 640,
-	.hsync_start = 640 + 40,           /* HFP = 40 */
-	.hsync_end   = 640 + 40 + 2,       /* HSync = 2 */
-	.htotal	     = 640 + 40 + 2 + 80,  /* HBP = 80 -> 762 */
+	.hsync_start = 640 + 30,        /* HFP = 30 */
+	.hsync_end   = 640 + 30 + 20,   /* HSync = 20 */
+	.htotal	     = 640 + 30 + 20 + 30, /* HBP = 30 -> 720 */
 	.vdisplay    = 480,
-	.vsync_start = 480 + 18,           /* VFP = 18 */
-	.vsync_end   = 480 + 18 + 2,       /* VSync = 2 */
-	.vtotal	     = 480 + 18 + 2 + 28,  /* VBP = 28 -> 528 */
-	.clock	     = 24150,
+	.vsync_start = 480 + 17,        /* VFP = 17 */
+	.vsync_end   = 480 + 17 + 5,    /* VSync = 5 */
+	.vtotal	     = 480 + 17 + 5 + 13, /* VBP = 13 -> 515 */
+	.clock	     = 22000,
 	.flags	     = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
 	.width_mm    = 70,              /* active area 70.08mm */
 	.height_mm   = 53,              /* active area 52.56mm */
@@ -222,8 +224,7 @@ static const struct st7703_panel_desc hd35074c30h_desc = {
 	.mode = &hd35074c30h_mode,
 	.lanes = 4,
 	.mode_flags = MIPI_DSI_MODE_VIDEO |
-		MIPI_DSI_MODE_VIDEO_BURST | MIPI_DSI_MODE_NO_EOT_PACKET |
-		MIPI_DSI_MODE_LPM,
+		MIPI_DSI_MODE_VIDEO_SYNC_PULSE,
 	.format = MIPI_DSI_FMT_RGB888,
 	.init_sequence = hd35074c30h_init_sequence,
 };
@@ -330,6 +331,21 @@ static int st7703_prepare(struct drm_panel *panel)
 
 	msleep(20);
 
+	/* Read manufacturer ID (RDID1/2/3 = 0xDA/0xDB/0xDC), only valid after
+	 * the SETEXTC Command2 unlock above. ST7703 = 0x83 0x12 0xF1 when the
+	 * OTP is programmed; 0x38 0x21 0x1F are the unprogrammed defaults. */
+	{
+		u8 id1 = 0, id2 = 0, id3 = 0;
+		int r1, r2, r3;
+
+		r1 = mipi_dsi_dcs_read(dsi, 0xDA, &id1, 1);
+		r2 = mipi_dsi_dcs_read(dsi, 0xDB, &id2, 1);
+		r3 = mipi_dsi_dcs_read(dsi, 0xDC, &id3, 1);
+		dev_info(ctx->dev,
+			 "Manufacturer ID: 0x%02x 0x%02x 0x%02x (ret %d/%d/%d)\n",
+			 id1, id2, id3, r1, r2, r3);
+	}
+
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	if (dsi_ctx.accum_err) {
 		dev_err(ctx->dev, "exit sleep failed, errors=%d\n",
@@ -400,39 +416,94 @@ static const struct drm_panel_funcs st7703_drm_funcs = {
 	.get_orientation = st7703_get_orientation,
 };
 
-static int allpixelson_set(void *data, u64 val)
+/* Debug helper: read one DCS register and log the bytes. */
+static void st7703_log_read(struct st7703 *ctx, u8 cmd, const char *name, int len)
+{
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	u8 buf[16] = { 0 };
+	ssize_t ret;
+
+	ret = mipi_dsi_dcs_read(dsi, cmd, buf, len);
+	if (ret < 0) {
+		dev_info(ctx->dev, "READ %-8s (0x%02x): err %zd\n",
+			 name, cmd, ret);
+		return;
+	}
+
+	dev_info(ctx->dev, "READ %-8s (0x%02x): %*ph\n", name, cmd, len, buf);
+}
+
+/*
+ * Dump every readable standard DCS status register (ST7703 datasheet
+ * section 6.2). Trigger by writing anything to this debugfs file; the
+ * results go to dmesg.
+ */
+static int st7703_debug_read_status(void *data, u64 val)
+{
+	struct st7703 *ctx = data;
+
+	dev_info(ctx->dev, "---- ST7703 standard DCS status dump ----\n");
+	st7703_log_read(ctx, MIPI_DCS_GET_DISPLAY_ID, "RDDID", 3);
+	st7703_log_read(ctx, MIPI_DCS_GET_POWER_MODE, "RDDPM", 1);
+	st7703_log_read(ctx, MIPI_DCS_GET_ADDRESS_MODE, "RDDMADCTR", 1);
+	st7703_log_read(ctx, MIPI_DCS_GET_PIXEL_FORMAT, "RDDCOLMOD", 1);
+	st7703_log_read(ctx, MIPI_DCS_GET_DISPLAY_MODE, "RDDIM", 1);
+	st7703_log_read(ctx, MIPI_DCS_GET_SIGNAL_MODE, "RDDSM", 1);
+	st7703_log_read(ctx, MIPI_DCS_GET_DIAGNOSTIC_RESULT, "RDDSDR", 1);
+	st7703_log_read(ctx, MIPI_DCS_GET_DISPLAY_BRIGHTNESS, "RDDISBV", 1);
+	st7703_log_read(ctx, MIPI_DCS_GET_CONTROL_DISPLAY, "RDCTRLD", 1);
+	st7703_log_read(ctx, 0xDA, "RDID1", 1);
+	st7703_log_read(ctx, 0xDB, "RDID2", 1);
+	st7703_log_read(ctx, 0xDC, "RDID3", 1);
+
+	return 0;
+}
+DEFINE_SIMPLE_ATTRIBUTE(read_status_fops, NULL,
+			st7703_debug_read_status, "%llu\n");
+
+/*
+ * Self-test that shows a solid image WITHOUT the video stream, to
+ * separate "panel/power" problems from "video timing" problems:
+ *   1 -> ALLPON  (0x23) white screen
+ *   0 -> ALLPOFF (0x22) black screen
+ *   2 -> Normal Display Mode On (0x13), back to video
+ * The image is held until the next write (no auto-reset), so the user can
+ * watch whether the white screen fades to black on its own.
+ */
+static int st7703_debug_test_pattern(void *data, u64 val)
 {
 	struct st7703 *ctx = data;
 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
-	struct mipi_dsi_multi_context dsi_ctx = {.dsi = dsi};
+	ssize_t ret;
 
-	dev_dbg(ctx->dev, "Setting all pixels on\n");
-	mipi_dsi_generic_write_seq_multi(&dsi_ctx, ST7703_CMD_ALL_PIXEL_ON);
-	mipi_dsi_msleep(&dsi_ctx, val * 1000);
+	switch (val) {
+	case 1:
+		ret = mipi_dsi_dcs_write(dsi, ST7703_CMD_ALL_PIXEL_ON, NULL, 0);
+		dev_info(ctx->dev, "ALLPON (0x23) -> white, ret %zd\n", ret);
+		break;
+	case 0:
+		ret = mipi_dsi_dcs_write(dsi, ST7703_CMD_ALL_PIXEL_OFF, NULL, 0);
+		dev_info(ctx->dev, "ALLPOFF (0x22) -> black, ret %zd\n", ret);
+		break;
+	default:
+		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_ENTER_NORMAL_MODE, NULL, 0);
+		dev_info(ctx->dev, "Normal On (0x13) -> video, ret %zd\n", ret);
+		break;
+	}
 
-	/*
-	 * Reset the panel to get video back. NOTE: This isn't a
-	 * particularly safe thing to do in general because it assumes
-	 * that the screen was on to begin with, but this is just a
-	 * debugfs file so it's not a huge deal.
-	 */
-	drm_panel_disable(&ctx->panel);
-	drm_panel_unprepare(&ctx->panel);
-	drm_panel_prepare(&ctx->panel);
-	drm_panel_enable(&ctx->panel);
-
-	return dsi_ctx.accum_err;
+	return ret < 0 ? ret : 0;
 }
-
-DEFINE_SIMPLE_ATTRIBUTE(allpixelson_fops, NULL,
-			allpixelson_set, "%llu\n");
+DEFINE_SIMPLE_ATTRIBUTE(test_pattern_fops, NULL,
+			st7703_debug_test_pattern, "%llu\n");
 
 static void st7703_debugfs_init(struct st7703 *ctx)
 {
 	ctx->debugfs = debugfs_create_dir(DRV_NAME, NULL);
 
-	debugfs_create_file("allpixelson", 0600, ctx->debugfs, ctx,
-			    &allpixelson_fops);
+	debugfs_create_file("read_status", 0666, ctx->debugfs, ctx,
+			    &read_status_fops);
+	debugfs_create_file("test_pattern", 0666, ctx->debugfs, ctx,
+			    &test_pattern_fops);
 }
 
 static void st7703_debugfs_remove(struct st7703 *ctx)
