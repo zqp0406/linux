@@ -95,9 +95,7 @@ static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	 * Command2 writes are sent while the panel is still in sleep;
 	 * 0x11 (SLPOUT) and 0x29 (DISPON) are issued afterwards by enable().
 	 *
-	 * The vendor's active sequence does NOT send 0xC1 (SETPOWER); the
-	 * 0xC1 values in the .txt are commented-out experiments. We rely on
-	 * the panel's MTP for the VGH/VGL power settings (16.24V / -9.47V).
+	 * 0xC1 (SETPOWER) uses vendor commented value #1.
 	 * 0xB4 (SETCYC) = 0x82 sets column inversion (vendor note: fixes
 	 * gray-level horizontal stripes).
 	 */
@@ -130,9 +128,9 @@ static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER_EXT, 0x2A, 0x62,
 				     0xF0, 0x60);
 
-	/* SETMIPI: 4-lane, RTERM=90ohm, TX_CLK=/16 */
+	/* SETMIPI: 2-lane, RTERM=90ohm, TX_CLK=/16 */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETMIPI,
-				     0x33, 0x81, 0x05, 0xF9, 0x0E, 0x0E, 0x20,
+				     0x31, 0x81, 0x05, 0xF9, 0x0E, 0x0E, 0x20,
 				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 				     0x44, 0x25, 0x00, 0x90, 0x0A, 0x00, 0x00,
 				     0x01, 0x4F, 0x01, 0x00, 0x00, 0x37);
@@ -148,13 +146,11 @@ static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETSCR, 0x73, 0x73, 0x50,
 				     0x50, 0x00, 0x00, 0x12, 0x70, 0x00);
 
-	/* SETPOWER: vendor commented value #2 (VGH=16.24V, VGL=-9.47V).
-	 * The panel's OTP is blank (manufacturer ID = 38/21/1F, not 83/12/F1),
-	 * so the MTP default for VGH/VGL is invalid and must be set explicitly
-	 * here or the gate drive collapses -> white fades to black. */
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER, 0x25, 0xC0,
-				     0x32, 0x32, 0x77, 0xE4, 0xFF, 0xFF,
-				     0xCC, 0xCC, 0x77, 0x77);
+	/* SETPOWER: vendor commented value #1 (FBOFF=1 open-loop, faster pump
+	 * clock: stage1=2.1MHz, stage2=4.5MHz, stage3=9MHz; APS=Small). */
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER, 0x53, 0xC0,
+				     0x32, 0x32, 0x77, 0xE1, 0xDD, 0xDD,
+				     0x77, 0x77, 0x33, 0x33);
 
 	/* SETECO */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETECO, 0x82, 0x00, 0xBF,
@@ -222,7 +218,7 @@ static const struct drm_display_mode hd35074c30h_mode = {
 
 static const struct st7703_panel_desc hd35074c30h_desc = {
 	.mode = &hd35074c30h_mode,
-	.lanes = 4,
+	.lanes = 2,
 	.mode_flags = MIPI_DSI_MODE_VIDEO |
 		MIPI_DSI_MODE_VIDEO_SYNC_PULSE,
 	.format = MIPI_DSI_FMT_RGB888,
@@ -303,9 +299,9 @@ static int st7703_prepare(struct drm_panel *panel)
 		goto disable_vcc;
 	}
 
-	/* Assert reset for 20ms, then release and wait 200ms. */
+	/* Assert reset for 120ms, then release and wait 200ms. */
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	msleep(20);
+	msleep(120);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	msleep(200);
 
