@@ -128,7 +128,7 @@ static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER_EXT, 0x2A, 0x62,
 				     0xF0, 0x60);
 
-	/* SETMIPI: 2-lane (test), RTERM=90ohm, TX_CLK=/16 */
+	/* SETMIPI: 2-lane, RTERM=90ohm, TX_CLK=/16 */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETMIPI,
 				     0x31, 0x81, 0x05, 0xF9, 0x0E, 0x0E, 0x20,
 				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -306,11 +306,11 @@ static int st7703_prepare(struct drm_panel *panel)
 		goto disable_vcc;
 	}
 
-	/* Assert reset for 120ms, then release and wait 200ms. */
+	/* Assert reset for 20ms, then release and wait 150ms. */
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	msleep(120);
+	msleep(20);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	msleep(200);
+	msleep(150);
 
 	/* Read display ID to verify DSI communication. */
 	ret = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_DISPLAY_ID, &id, 1);
