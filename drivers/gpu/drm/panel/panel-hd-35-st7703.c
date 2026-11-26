@@ -128,9 +128,9 @@ static void hd35074c30h_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER_EXT, 0x2A, 0x62,
 				     0xF0, 0x60);
 
-	/* SETMIPI: 4-lane, RTERM=90ohm, TX_CLK=/16 */
+	/* SETMIPI: 2-lane (test), RTERM=90ohm, TX_CLK=/16 */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, ST7703_CMD_SETMIPI,
-				     0x33, 0x81, 0x05, 0xF9, 0x0E, 0x0E, 0x20,
+				     0x31, 0x81, 0x05, 0xF9, 0x0E, 0x0E, 0x20,
 				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 				     0x44, 0x25, 0x00, 0x90, 0x0A, 0x00, 0x00,
 				     0x01, 0x4F, 0x01, 0x00, 0x00, 0x37);
@@ -218,9 +218,16 @@ static const struct drm_display_mode hd35074c30h_mode = {
 
 static const struct st7703_panel_desc hd35074c30h_desc = {
 	.mode = &hd35074c30h_mode,
-	.lanes = 4,
-	.mode_flags = MIPI_DSI_MODE_VIDEO |
-		MIPI_DSI_MODE_VIDEO_SYNC_PULSE,
+	.lanes = 2,
+	// .mode_flags = MIPI_DSI_MODE_VIDEO_HSE |
+	// 	MIPI_DSI_MODE_VIDEO |
+	// 	MIPI_DSI_MODE_LPM |
+	// 	MIPI_DSI_MODE_VIDEO_BURST |
+	// 	MIPI_DSI_MODE_NO_EOT_PACKET,
+	.mode_flags = MIPI_DSI_MODE_VIDEO_HSE |
+		MIPI_DSI_MODE_VIDEO |
+		MIPI_DSI_MODE_LPM |
+		MIPI_DSI_CLOCK_NON_CONTINUOUS,
 	.format = MIPI_DSI_FMT_RGB888,
 	.init_sequence = hd35074c30h_init_sequence,
 };
