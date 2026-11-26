@@ -219,11 +219,6 @@ static const struct drm_display_mode hd35074c30h_mode = {
 static const struct st7703_panel_desc hd35074c30h_desc = {
 	.mode = &hd35074c30h_mode,
 	.lanes = 2,
-	// .mode_flags = MIPI_DSI_MODE_VIDEO_HSE |
-	// 	MIPI_DSI_MODE_VIDEO |
-	// 	MIPI_DSI_MODE_LPM |
-	// 	MIPI_DSI_MODE_VIDEO_BURST |
-	// 	MIPI_DSI_MODE_NO_EOT_PACKET,
 	.mode_flags = MIPI_DSI_MODE_VIDEO_HSE |
 		MIPI_DSI_MODE_VIDEO |
 		MIPI_DSI_MODE_LPM |
