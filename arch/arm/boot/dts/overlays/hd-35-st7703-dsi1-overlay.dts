@@ -46,6 +46,7 @@
  *   [all]
  *   dtoverlay=vc4-kms-v3d
  *   dtoverlay=i2c0,pins_44_45=1    <-- 启用 I2C0 控制器(GPIO44/45), 禁用 i2c0mux
+ *   dtoverlay=i2c-rtc,pcf85063a
  *   dtoverlay=hd-35-st7703-dsi1
  *   (PWM0 由 overlay fragment@2 直接启用, 无需 dtparam=pwm=on)
  *
