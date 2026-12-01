@@ -3,7 +3,7 @@
  * Driver for Huadi HD35074C30-H 3.5" 640x480 IPS panel,
  * based on the Sitronix ST7703 controller.
  *
- * Panel: HD35074C30-H (640x480, MIPI-DSI 4-lane, ST7703)
+ * Panel: HD35074C30-H (640x480, MIPI-DSI 2-lane, ST7703)
  *
  * Init sequence follows vendor file ST7703_BOE035I_4lane_V01.txt verbatim.
  * Timing from vendor RGB-output diagram (3.5寸/640X480.png):
@@ -17,7 +17,6 @@
  *   unprepare()-> reset + power off
  */
 
-#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/media-bus-format.h>
@@ -36,8 +35,6 @@
 #define DRV_NAME "panel-hd-35-st7703"
 
 /* Manufacturer specific commands sent via DSI */
-#define ST7703_CMD_ALL_PIXEL_OFF 0x22
-#define ST7703_CMD_ALL_PIXEL_ON	 0x23
 #define ST7703_CMD_SETAPID	 0xB1
 #define ST7703_CMD_SETDISP	 0xB2
 #define ST7703_CMD_SETRGBIF	 0xB3
@@ -68,7 +65,6 @@ struct st7703 {
 	struct regulator *iovcc;
 	bool prepared;
 
-	struct dentry *debugfs;
 	const struct st7703_panel_desc *desc;
 	enum drm_panel_orientation orientation;
 };
@@ -414,102 +410,6 @@ static const struct drm_panel_funcs st7703_drm_funcs = {
 	.get_orientation = st7703_get_orientation,
 };
 
-/* Debug helper: read one DCS register and log the bytes. */
-static void st7703_log_read(struct st7703 *ctx, u8 cmd, const char *name, int len)
-{
-	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
-	u8 buf[16] = { 0 };
-	ssize_t ret;
-
-	ret = mipi_dsi_dcs_read(dsi, cmd, buf, len);
-	if (ret < 0) {
-		dev_info(ctx->dev, "READ %-8s (0x%02x): err %zd\n",
-			 name, cmd, ret);
-		return;
-	}
-
-	dev_info(ctx->dev, "READ %-8s (0x%02x): %*ph\n", name, cmd, len, buf);
-}
-
-/*
- * Dump every readable standard DCS status register (ST7703 datasheet
- * section 6.2). Trigger by writing anything to this debugfs file; the
- * results go to dmesg.
- */
-static int st7703_debug_read_status(void *data, u64 val)
-{
-	struct st7703 *ctx = data;
-
-	dev_info(ctx->dev, "---- ST7703 standard DCS status dump ----\n");
-	st7703_log_read(ctx, MIPI_DCS_GET_DISPLAY_ID, "RDDID", 3);
-	st7703_log_read(ctx, MIPI_DCS_GET_POWER_MODE, "RDDPM", 1);
-	st7703_log_read(ctx, MIPI_DCS_GET_ADDRESS_MODE, "RDDMADCTR", 1);
-	st7703_log_read(ctx, MIPI_DCS_GET_PIXEL_FORMAT, "RDDCOLMOD", 1);
-	st7703_log_read(ctx, MIPI_DCS_GET_DISPLAY_MODE, "RDDIM", 1);
-	st7703_log_read(ctx, MIPI_DCS_GET_SIGNAL_MODE, "RDDSM", 1);
-	st7703_log_read(ctx, MIPI_DCS_GET_DIAGNOSTIC_RESULT, "RDDSDR", 1);
-	st7703_log_read(ctx, MIPI_DCS_GET_DISPLAY_BRIGHTNESS, "RDDISBV", 1);
-	st7703_log_read(ctx, MIPI_DCS_GET_CONTROL_DISPLAY, "RDCTRLD", 1);
-	st7703_log_read(ctx, 0xDA, "RDID1", 1);
-	st7703_log_read(ctx, 0xDB, "RDID2", 1);
-	st7703_log_read(ctx, 0xDC, "RDID3", 1);
-
-	return 0;
-}
-DEFINE_SIMPLE_ATTRIBUTE(read_status_fops, NULL,
-			st7703_debug_read_status, "%llu\n");
-
-/*
- * Self-test that shows a solid image WITHOUT the video stream, to
- * separate "panel/power" problems from "video timing" problems:
- *   1 -> ALLPON  (0x23) white screen
- *   0 -> ALLPOFF (0x22) black screen
- *   2 -> Normal Display Mode On (0x13), back to video
- * The image is held until the next write (no auto-reset), so the user can
- * watch whether the white screen fades to black on its own.
- */
-static int st7703_debug_test_pattern(void *data, u64 val)
-{
-	struct st7703 *ctx = data;
-	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
-	ssize_t ret;
-
-	switch (val) {
-	case 1:
-		ret = mipi_dsi_dcs_write(dsi, ST7703_CMD_ALL_PIXEL_ON, NULL, 0);
-		dev_info(ctx->dev, "ALLPON (0x23) -> white, ret %zd\n", ret);
-		break;
-	case 0:
-		ret = mipi_dsi_dcs_write(dsi, ST7703_CMD_ALL_PIXEL_OFF, NULL, 0);
-		dev_info(ctx->dev, "ALLPOFF (0x22) -> black, ret %zd\n", ret);
-		break;
-	default:
-		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_ENTER_NORMAL_MODE, NULL, 0);
-		dev_info(ctx->dev, "Normal On (0x13) -> video, ret %zd\n", ret);
-		break;
-	}
-
-	return ret < 0 ? ret : 0;
-}
-DEFINE_SIMPLE_ATTRIBUTE(test_pattern_fops, NULL,
-			st7703_debug_test_pattern, "%llu\n");
-
-static void st7703_debugfs_init(struct st7703 *ctx)
-{
-	ctx->debugfs = debugfs_create_dir(DRV_NAME, NULL);
-
-	debugfs_create_file("read_status", 0666, ctx->debugfs, ctx,
-			    &read_status_fops);
-	debugfs_create_file("test_pattern", 0666, ctx->debugfs, ctx,
-			    &test_pattern_fops);
-}
-
-static void st7703_debugfs_remove(struct st7703 *ctx)
-{
-	debugfs_remove_recursive(ctx->debugfs);
-	ctx->debugfs = NULL;
-}
-
 static int st7703_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -576,7 +476,6 @@ static int st7703_probe(struct mipi_dsi_device *dsi)
 		 drm_mode_vrefresh(ctx->desc->mode),
 		 mipi_dsi_pixel_format_to_bpp(dsi->format), dsi->lanes);
 
-	st7703_debugfs_init(ctx);
 	return 0;
 }
 
@@ -590,8 +489,6 @@ static void st7703_remove(struct mipi_dsi_device *dsi)
 		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
 
 	drm_panel_remove(&ctx->panel);
-
-	st7703_debugfs_remove(ctx);
 }
 
 static const struct of_device_id st7703_of_match[] = {
