@@ -28,7 +28,7 @@
  *    GPIO44        -> 触摸 SDA0      (ALT1)
  *    GPIO45        -> 触摸 SCL0      (ALT1)
  *    GPIO20        -> 触摸 INT       (下降沿触发, 需外部上拉)
- *    GPIO26        -> 触摸 RST       (芯片低有效; DT 用 GPIO_ACTIVE_HIGH, goodix 约定)
+ *    GPIO26        -> 触摸 RST       (实测芯片高有效: 高=复位/关, 低=运行; DT 用 GPIO_ACTIVE_LOW)
  *
  * =============================================================================
  * I2C 总线拓扑
@@ -343,7 +343,7 @@
 				pinctrl-0 = <&touch_pins>;
 				interrupt-parent = <&gpio>;
 				interrupts = <20 IRQ_TYPE_EDGE_FALLING>;	/* 下降沿 */
-				reset-gpios = <&gpio 26 GPIO_ACTIVE_HIGH>;	/* goodix 约定高有效, 芯片复位实际低有效 */
+				reset-gpios = <&gpio 26 GPIO_ACTIVE_LOW>;	/* 实测: 触摸RST高有效(高=复位/关,低=运行), 用ACTIVE_LOW让goodix输出正确时序 */
 				irq-gpios = <&gpio 20 GPIO_ACTIVE_HIGH>;	/* goodix 约定高有效 */
 				touchscreen-size-x = <640>;
 				touchscreen-size-y = <480>;
