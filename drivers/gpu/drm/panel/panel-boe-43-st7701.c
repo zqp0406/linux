@@ -222,15 +222,15 @@ static int st7701s_init_sequence(struct mipi_dsi_device *dsi)
  * ==================================================================
  */
 static const struct drm_display_mode st7701s_mode = {
-	.clock = 36000,
+	.clock = 25000,
 	.hdisplay = 480,
-	.hsync_start = 480 + 120,        /* HFP = 120 */
-	.hsync_end = 480 + 120 + 10,     /* HSync = 10 */
-	.htotal = 480 + 120 + 10 + 120,  /* HBP = 120 -> 730 */
+	.hsync_start = 480 + 20,		/* HFP = 20 */
+	.hsync_end = 480 + 20 + 2,		/* HSync = 2 */
+	.htotal = 480 + 20 + 2 + 20,	/* HBP = 20 -> 522 */
 	.vdisplay = 800,
-	.vsync_start = 800 + 8,          /* VFP = 8 */
-	.vsync_end = 800 + 8 + 2,        /* VSync = 2 */
-	.vtotal = 800 + 8 + 2 + 8,       /* VBP = 8 -> 818 */
+	.vsync_start = 800 + 8,			/* VFP = 8 */
+	.vsync_end = 800 + 8 + 2,		/* VSync = 2 */
+	.vtotal = 800 + 8 + 2 + 8,		/* VBP = 8 -> 818 */
 	.width_mm = 56,
 	.height_mm = 94,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
