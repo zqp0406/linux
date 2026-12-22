@@ -97,6 +97,7 @@ obj-$(CONFIG_DRM_PANEL_SHARP_LQ101R1SX01) += panel-sharp-lq101r1sx01.o
 obj-$(CONFIG_DRM_PANEL_SHARP_LS037V7DW01) += panel-sharp-ls037v7dw01.o
 obj-$(CONFIG_DRM_PANEL_SHARP_LS043T1LE01) += panel-sharp-ls043t1le01.o
 obj-$(CONFIG_DRM_PANEL_SHARP_LS060T1SX01) += panel-sharp-ls060t1sx01.o
+obj-$(CONFIG_DRM_PANEL_BOE_40_GH7013) += panel-boe-40-gh7013.o
 obj-$(CONFIG_DRM_PANEL_BOE_43_ST7701) += panel-boe-43-st7701.o
 obj-$(CONFIG_DRM_PANEL_HD_35_ST7703) += panel-hd-35-st7703.o
 obj-$(CONFIG_DRM_PANEL_SITRONIX_ST7701) += panel-sitronix-st7701.o
